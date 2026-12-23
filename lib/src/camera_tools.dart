@@ -212,10 +212,14 @@ extension CameraTools on RobotSdk {
   }
 }
 
+enum _DemoLayout { single, split, pip, grid }
+
 class _DemoCamera extends ChangeNotifier {
   var directions = CameraSettings.directions.keys.toList();
   final targets = <int, CameraQuality>{};
-  var current = 'front', pip = false, left = true, right = true, version = 0;
+  var current = 'front', left = true, right = true, version = 0;
+  bool desktopControl = false;
+  _DemoLayout? layout;
   bool get single => directions.length == 1;
   bool enabled(String d) =>
       single ||
@@ -225,24 +229,56 @@ class _DemoCamera extends ChangeNotifier {
           ? right
           : true);
   String? get alternate {
+    if (desktopControl && (current == 'left' || current == 'right')) {
+      final side = current == 'left' ? 'right' : 'left';
+      return directions.contains(side) && enabled(side) ? side : null;
+    }
     final other = current == 'front' ? 'rear' : 'front';
     return !single && directions.contains(other) ? other : null;
   }
+
+  bool get canGrid => desktopControl && directions.length >= 3;
+  bool get grid => canGrid && layout == _DemoLayout.grid;
+  bool get split =>
+      desktopControl &&
+      (layout ?? _DemoLayout.split) == _DemoLayout.split &&
+      alternate != null;
+  bool get pip => layout == _DemoLayout.pip && alternate != null;
+  String? get inset => split || pip ? alternate : null;
 
   Map<String, Object?> get status => {
     'choices': single ? ['single'] : directions.where(enabled).toList(),
     'current': current,
     'pip': pip,
-    'inset': pip ? alternate : null,
+    if (desktopControl) ...{
+      'split': split,
+      'canSplit': alternate != null,
+      'canGrid': canGrid,
+      'grid': grid,
+      'primarySlot': current,
+    },
+    'inset': inset,
     'canPip': alternate != null,
     'directions': {for (final d in directions) single ? 'single' : d: d},
   };
 
   void select(String mode) {
-    if (mode == 'pipOff') {
-      pip = false;
+    if (canGrid && const {'gridOn', 'splitOn', 'pipOn'}.contains(mode)) {
+      final nextLeft = mode == 'gridOn' && directions.contains('left');
+      final nextRight = mode == 'gridOn' && directions.contains('right');
+      if (left != nextLeft || right != nextRight) version++;
+      left = nextLeft;
+      right = nextRight;
+      if (!enabled(current)) current = 'front';
+    }
+    if (mode == 'gridOn' && canGrid) {
+      layout = _DemoLayout.grid;
+    } else if (mode == 'pipOff') {
+      layout = _DemoLayout.single;
+    } else if (mode == 'splitOn' && desktopControl && alternate != null) {
+      layout = _DemoLayout.split;
     } else if (mode == 'pipOn' && alternate != null) {
-      pip = true;
+      layout = _DemoLayout.pip;
     } else if (mode == 'auto') {
       current = single ? 'single' : 'front';
     } else if (mode == 'hd' || mode == 'lowLatency') {
@@ -254,6 +290,7 @@ class _DemoCamera extends ChangeNotifier {
           : 'front';
     } else if ((single && mode == 'single') ||
         (!single && directions.contains(mode) && enabled(mode))) {
+      if (grid) layout = _DemoLayout.single;
       current = mode;
     } else {
       throw const RobotException('该镜头暂无画面');
@@ -301,7 +338,7 @@ class _DemoCamera extends ChangeNotifier {
   }
 }
 
-/// 离线演示使用图示区分主视角和小窗，不采集摄像头。
+/// 离线演示使用图示区分前后画面和小窗，不采集摄像头。
 class DemoCameraInset extends StatefulWidget {
   const DemoCameraInset({super.key, required this.robot, this.sn});
   final RobotSdk robot;
@@ -314,16 +351,203 @@ class _DemoCameraInsetState extends State<DemoCameraInset> {
   @override
   void initState() {
     super.initState();
+    _bind();
+  }
+
+  @override
+  void didUpdateWidget(DemoCameraInset oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sn != widget.sn || oldWidget.robot != widget.robot) _bind();
+  }
+
+  void _bind() {
+    if (widget.robot._demoControlSn != null &&
+        widget.robot._demoControlSn != widget.sn) {
+      widget.robot._resetDemoCamera();
+    }
+    widget.robot._demoControlSn = widget.sn;
+    final camera = widget.robot._demoCamera;
+    camera.desktopControl = widget.robot.isDesktop && widget.sn != null;
     if (widget.sn != null &&
         widget.robot._demoDevices.any(
           (d) => d.sn == widget.sn && d.capabilities['cameras'] == 1,
         )) {
-      widget.robot._demoCamera
+      camera
         ..directions = ['front']
         ..current = 'single'
-        ..pip = false;
+        ..layout = _DemoLayout.single;
     }
   }
+
+  Widget _desktopPreview(_DemoCamera camera) {
+    final inset = camera.inset;
+    Widget feed(String direction, {bool small = false}) {
+      if (!camera.enabled(direction) ||
+          !camera.directions.contains(direction)) {
+        return Center(
+          child: Text('${CameraSettings.directions[direction]}摄 · 推流已关闭'),
+        );
+      }
+      final primary = direction == camera.current;
+      final title = '${CameraSettings.directions[direction]}摄';
+      final front = direction == 'front' || direction == 'left';
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          CustomPaint(painter: _Grid(front)),
+          Center(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.videocam_outlined,
+                    size: small ? 22 : 40,
+                    color: front
+                        ? const Color(0xff8cdcce)
+                        : const Color(0xff95bce2),
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    '模拟$title',
+                    style: TextStyle(
+                      color: const Color(0xffd3e9fa),
+                      fontSize: small ? 12 : 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            left: small ? 10 : 22,
+            top: small ? 10 : 20,
+            child: _label(
+              title,
+              primary,
+              !widget.robot.isPhoneConsole &&
+                  primary &&
+                  camera.split &&
+                  inset != null,
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (camera.grid) {
+      return Column(
+        children: [
+          for (final row in const [
+            ['front', 'rear'],
+            ['left', 'right'],
+          ])
+            Expanded(
+              child: Row(
+                textDirection: TextDirection.ltr,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final d in row) Expanded(child: feed(d, small: true)),
+                ],
+              ),
+            ),
+        ],
+      );
+    }
+    // L only changes the primary. Both viewpoints stay in their physical order.
+    if (camera.split) {
+      return Row(
+        textDirection: TextDirection.ltr,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: feed(
+              camera.current == 'left' || camera.current == 'right'
+                  ? 'left'
+                  : 'front',
+            ),
+          ),
+          const ColoredBox(color: Color(0xff60747b), child: SizedBox(width: 2)),
+          Expanded(
+            child: feed(
+              camera.current == 'left' || camera.current == 'right'
+                  ? 'right'
+                  : 'rear',
+            ),
+          ),
+        ],
+      );
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        feed(camera.current),
+        if (inset != null)
+          LayoutBuilder(
+            builder: (context, box) {
+              // Match the desktop SDK's inset frame and swap affordance.
+              final width = (box.maxWidth * .27)
+                  .clamp(0.0, box.maxHeight * .58)
+                  .clamp(0.0, 480.0);
+              return Align(
+                alignment: Alignment.topRight,
+                child: Container(
+                  margin: const EdgeInsets.all(16),
+                  width: width,
+                  height: width * 9 / 16,
+                  clipBehavior: Clip.antiAlias,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: Colors.white70, width: 1.5),
+                  ),
+                  child: feed(inset, small: true),
+                ),
+              );
+            },
+          ),
+      ],
+    );
+  }
+
+  Widget _label(String title, bool primary, bool shortcut) => FittedBox(
+    fit: BoxFit.scaleDown,
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: primary ? const Color(0xe515625e) : const Color(0xce12232c),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            title,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (shortcut) ...[
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                border: Border.all(color: Colors.white70),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: const Text(
+                'L',
+                style: TextStyle(color: Colors.white, fontSize: 11),
+              ),
+            ),
+          ],
+        ],
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -332,7 +556,10 @@ class _DemoCameraInsetState extends State<DemoCameraInset> {
       child: ListenableBuilder(
         listenable: camera,
         builder: (context, _) {
-          final inset = camera.alternate;
+          if (camera.desktopControl && !camera.single) {
+            return _desktopPreview(camera);
+          }
+          final inset = camera.inset;
           final title =
               CameraSettings.directions[camera.current] ??
               CameraSettings.directions[camera.directions.first];

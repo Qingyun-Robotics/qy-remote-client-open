@@ -22,7 +22,8 @@ Future<void> _demo(WidgetTester tester, Size size) async {
       home: PartnerHome(robot: robot),
       routes: {
         '/control': (context) {
-          final device = ModalRoute.of(context)!.settings.arguments! as RobotDevice;
+          final device =
+              ModalRoute.of(context)!.settings.arguments! as RobotDevice;
           return Scaffold(
             body: Center(
               child: TextButton(
@@ -39,17 +40,28 @@ Future<void> _demo(WidgetTester tester, Size size) async {
   await tester.tap(find.text('体验演示'));
   await _frame(tester);
   expect(find.text('巡检一号'), findsOneWidget);
-  expect(find.text('D1'), findsWidgets);
+  expect(find.text('智身 XG 在线'), findsOneWidget);
   expect(tester.takeException(), isNull);
 }
 
 void main() {
+  testWidgets('简版 Go2 卡片提供独立关联入口，不触发接管', (tester) async {
+    await _demo(tester, const Size(360, 720));
+    expect(find.text('宇树 Go2 在线'), findsOneWidget);
+    await tester.tap(find.byTooltip('管理宇树 Go2 关联'));
+    await _frame(tester);
+    expect(find.text('本机已关联 Go2'), findsOneWidget);
+    expect(find.text('进入设备控制？'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('账号登录输入、错误提示与密码清除均不访问网络', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(360, 720);
     addTearDown(tester.view.reset);
     final robot = _FormRobot();
     await tester.pumpWidget(MaterialApp(home: PartnerHome(robot: robot)));
+    await _frame(tester);
     final password = find.byKey(const Key('password'));
     final account = find.byKey(const Key('account'));
     expect(find.text('体验演示'), findsNothing);
@@ -138,7 +150,11 @@ void main() {
     });
   }
 
-  for (final size in [const Size(360, 720), const Size(740, 360), const Size(1200, 800)]) {
+  for (final size in [
+    const Size(360, 720),
+    const Size(740, 360),
+    const Size(1200, 800),
+  ]) {
     testWidgets('设备列表、搜索、退出 $size', (tester) async {
       await _demo(tester, size);
       await tester.tap(find.byTooltip('搜索设备'));
@@ -183,7 +199,7 @@ void main() {
     await _frame(tester);
     expect(find.byType(RobotVideo), findsNWidgets(2));
 
-    await tester.tap(find.text('控制').last);
+    await tester.tap(find.byKey(const Key('control-DEMO-D1-03')));
     await _frame(tester);
     expect(find.text('进入设备控制？'), findsNothing);
     await tester.tap(find.text('控制').first);
@@ -229,6 +245,8 @@ void main() {
 class _FormRobot extends RobotSdk {
   @override
   bool get demo => false;
+  @override
+  Future<String?> restoreLogin() async => null;
   String? lastName;
   @override
   Future<void> login(String account, String password) async {
@@ -256,7 +274,8 @@ class _ExpiringRobot extends RobotSdk {
   final refresh = Completer<List<RobotDevice>>();
   int requests = 0, logouts = 0;
   @override
-  Future<List<RobotDevice>> devices() => ++requests == 2 ? refresh.future : super.devices();
+  Future<List<RobotDevice>> devices() =>
+      ++requests == 2 ? refresh.future : super.devices();
 
   @override
   Future<void> logout() {

@@ -60,10 +60,10 @@ void main() {
       final robot = _TestRobot(demo: true);
       await _show(tester, robot, size);
       expect(find.byKey(Key('login-layout-$layout')), findsOneWidget);
-      expect(find.text('擎云遥控'), findsOneWidget);
+      expect(find.text('具安远控'), findsOneWidget);
       expect(
         tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
-        const Color(0xfff4f6f3),
+        const Color(0xff111113),
       );
       final product = find.byType(PatrolDogRender);
       expect(product, findsOneWidget);

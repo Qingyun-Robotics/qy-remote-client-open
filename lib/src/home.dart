@@ -4,31 +4,29 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'branding.dart';
+import 'login_session.dart';
 import 'robot.dart';
 
-const _blue = Color(0xff357bff);
-const _mint = Color(0xff39dcb6);
-const _subtle = Color(0xff93a9c3);
-const _panel = Color(0xff122135);
-const _edge = Color(0xff243850);
-const _background = Color(0xff09121e);
-const _brand = 'D1 机器人控制台';
+const _blue = Color(0xff008d7e);
+const _mint = Color(0xff04dec1);
+const _subtle = Color(0xffb6b6bb);
+const _panel = Color(0xff212124);
+const _edge = Color(0xff414144);
+const _background = Color(0xff111113);
 
-class PartnerHome extends StatefulWidget {
+class PartnerHome extends StatelessWidget {
   const PartnerHome({super.key, required this.robot});
   final RobotSdk robot;
 
   @override
-  State<PartnerHome> createState() => _PartnerHomeState();
-}
-
-class _PartnerHomeState extends State<PartnerHome> {
-  String? account;
-
-  @override
-  Widget build(BuildContext context) => account == null
-      ? _SignIn(widget.robot, (name) => setState(() => account = name))
-      : _Station(widget.robot, account!, () => setState(() => account = null));
+  Widget build(BuildContext context) => LoginSession(
+    key: ObjectKey(robot),
+    robot: robot,
+    login: (onSignedIn) => _SignIn(robot, onSignedIn),
+    devices: (account, onExit, onClearFailed) =>
+        _Station(robot, account, onExit, onClearFailed),
+  );
 }
 
 class _SignIn extends StatefulWidget {
@@ -90,7 +88,7 @@ class _SignInState extends State<_SignIn> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(_brand, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700)),
+        Text(appDisplayName, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700)),
         const SizedBox(height: 10),
         Text(
           demo ? '当前为离线演示，操作仅影响模拟设备。' : '请使用已分配设备权限的账号登录。',
@@ -179,7 +177,7 @@ class _SignInState extends State<_SignIn> {
                 painter: const _Beacon(),
                 child: Center(
                   child: Text(
-                    'D1',
+                    'QY',
                     textScaler: TextScaler.noScaling,
                     style: TextStyle(
                       fontSize: size * .24,
@@ -228,7 +226,7 @@ class _Beacon extends CustomPainter {
     canvas.translate(size.width / 2, size.height / 2);
     final glow = Paint()
       ..shader = const RadialGradient(
-        colors: [Color(0xff143e78), _background],
+        colors: [Color(0xff104e47), _background],
       ).createShader(Rect.fromCircle(center: Offset.zero, radius: r));
     canvas.drawCircle(Offset.zero, r, glow);
     final line = Paint()
@@ -257,10 +255,11 @@ class _Beacon extends CustomPainter {
 }
 
 class _Station extends StatefulWidget {
-  const _Station(this.robot, this.account, this.onExit);
+  const _Station(this.robot, this.account, this.onExit, this.onClearFailed);
   final RobotSdk robot;
   final String account;
   final VoidCallback onExit;
+  final VoidCallback onClearFailed;
   @override
   State<_Station> createState() => _StationState();
 }
@@ -343,15 +342,44 @@ class _StationState extends State<_Station> with WidgetsBindingObserver {
     });
     final dialog = confirmation;
     if (dialog != null && dialog.isActive) dialog.navigator?.removeRoute(dialog);
-    String? notice = expired ? '登录已过期，请重新登录' : null;
     try {
       await widget.robot.logout();
     } catch (_) {
-      notice ??= '本机已退出，未能确认服务器注销结果';
+      if (mounted) widget.onClearFailed();
+      return;
     }
     if (!mounted) return;
-    if (notice != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(notice)));
+    if (expired) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('登录已过期，请重新登录')),
+      );
+    }
     widget.onExit();
+  }
+
+  Future<void> _linkGo2(RobotDevice device) async {
+    if (busy || hidden || confirmation != null || !device.canManageGo2) return;
+    setState(() => busy = true);
+    try {
+      final result = await widget.robot.go2Authorize(device.sn);
+      if (!mounted || hidden) return;
+      final message = !result.linked
+          ? '本机未关联 Go2'
+          : result.matches(device.chassis!) ? '本机已关联 Go2' : 'Go2 机身编号不符';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    } catch (error) {
+      if (!mounted) return;
+      if (error is RobotException && error.expired) {
+        await _leave(expired: true);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('未能确认 Go2 关联结果')));
+      }
+    } finally {
+      if (mounted && _timer.isActive) {
+        setState(() => busy = false);
+        _refresh();
+      }
+    }
   }
 
   Future<void> _confirm({RobotDevice? device}) async {
@@ -365,7 +393,7 @@ class _StationState extends State<_Station> with WidgetsBindingObserver {
         content: Text(
           device == null
               ? '退出后将关闭全部视频。'
-              : '${device.name}\nSN  ${device.sn}\n\n进入控制会暂停监看，并可能接管其他终端的控制权。',
+              : '${device.name} · ${device.chassisLabel}\nSN  ${device.sn}\n\n进入控制会暂停监看，并可能接管其他终端的控制权。',
         ),
         actions: [
           TextButton(
@@ -388,13 +416,20 @@ class _StationState extends State<_Station> with WidgetsBindingObserver {
     if (!mounted || confirmed != true || busy || hidden || epoch != visibilityEpoch) return;
     final current = device == null
         ? null
-        : devices.where((d) => d.sn == device.sn && d.supportsControl && d.enabled && d.online).firstOrNull;
+        : devices.where((d) => d.sameAttachment(device) && d.canTakeControl).firstOrNull;
     if (device != null && current == null) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('设备当前不可用')));
       return;
     }
     setState(() => busy = true);
     try {
+      if (current != null && !await widget.robot.hasChassisAccess(current)) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('请先在设备列表中关联对应的宇树 Go2')),
+        );
+        return;
+      }
+      if (!mounted || hidden || epoch != visibilityEpoch) return;
       // 先卸载视频控件，再等待 SDK 释放静音监看连接，最后进入独占会话。
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted) return;
@@ -423,7 +458,7 @@ class _StationState extends State<_Station> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final results = devices
-        .where((d) => [d.name, d.sn, d.remark].any((s) => s.toLowerCase().contains(query)))
+        .where((d) => [d.name, d.sn, d.remark, d.boardModelLabel, d.chassisLabel].any((s) => s.toLowerCase().contains(query)))
         .toList();
     final online = devices.where((d) => d.enabled && d.online).length;
     return Scaffold(
@@ -442,7 +477,7 @@ class _StationState extends State<_Station> with WidgetsBindingObserver {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        widget.robot.demo ? 'D1 · 演示' : 'D1 · ${widget.account}',
+                        widget.robot.demo ? '$appDisplayName · 演示' : '$appDisplayName · ${widget.account}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
@@ -554,6 +589,7 @@ class _StationState extends State<_Station> with WidgetsBindingObserver {
                         itemBuilder: (_, i) => _DeviceCard(
                           device: results[i],
                           onOpen: () => _confirm(device: results[i]),
+                          onLink: () => _linkGo2(results[i]),
                         ),
                       ),
               ),
@@ -566,7 +602,8 @@ class _StationState extends State<_Station> with WidgetsBindingObserver {
 }
 
 class _DeviceCard extends StatelessWidget {
-  const _DeviceCard({required this.device, required this.onOpen, this.video});
+  const _DeviceCard({required this.device, required this.onOpen, this.video, this.onLink});
+  final VoidCallback? onLink;
   final RobotDevice device;
   final VoidCallback onOpen;
   final Widget? video;
@@ -574,11 +611,7 @@ class _DeviceCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final online = device.enabled && device.online;
-    final status = !device.enabled
-        ? '已停用'
-        : online
-        ? '在线'
-        : '离线';
+    final status = device.boardStatus;
     final color = online ? _mint : _subtle;
     final name = Text(
       device.name,
@@ -588,7 +621,7 @@ class _DeviceCard extends StatelessWidget {
     );
     final button = FilledButton(
       key: ValueKey('control-${device.sn}'),
-      onPressed: online && device.supportsControl ? onOpen : null,
+      onPressed: device.canTakeControl ? onOpen : null,
       style: FilledButton.styleFrom(
         minimumSize: const Size(64, 36),
         backgroundColor: _blue,
@@ -596,7 +629,7 @@ class _DeviceCard extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 12),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
-      child: Text(device.supportsControl ? '控制' : '仅监看'),
+      child: Text(device.canTakeControl ? '控制' : '仅监看'),
     );
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -654,18 +687,18 @@ class _DeviceCard extends StatelessWidget {
                           children: [
                             const Icon(Icons.memory_outlined, color: _subtle, size: 17),
                             const SizedBox(width: 5),
-                            const Expanded(
+                            Expanded(
                               child: Text(
-                                'D1',
+                                device.dogSummary,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(color: _subtle, fontSize: 13),
+                                style: const TextStyle(color: _subtle, fontSize: 13),
                               ),
                             ),
-                            if (online && device.power != null) ...[
+                            if (device.batteryPercent case final int percent) ...[
                               const Icon(Icons.battery_std_rounded, color: _mint, size: 15),
                               Text(
-                                '${device.power!.round()}%',
+                                '$percent%',
                                 style: const TextStyle(color: _mint, fontSize: 12),
                               ),
                             ],
@@ -676,7 +709,20 @@ class _DeviceCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 10),
-                button,
+                if (device.canManageGo2 && onLink != null)
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      button,
+                      IconButton(
+                        tooltip: '管理宇树 Go2 关联',
+                        onPressed: onLink,
+                        icon: const Icon(Icons.link_rounded),
+                      ),
+                    ],
+                  )
+                else
+                  button,
               ],
             ),
           ),
@@ -741,7 +787,7 @@ class _MonitorGrid extends StatelessWidget {
                     onOpen: () => onOpen(d),
                     video: paused || !d.enabled || !d.online
                         ? ColoredBox(
-                            color: const Color(0xff0d1929),
+                            color: const Color(0xff161618),
                             child: Center(
                               child: Icon(
                                 paused ? Icons.pause_circle_outline : Icons.videocam_off_outlined,

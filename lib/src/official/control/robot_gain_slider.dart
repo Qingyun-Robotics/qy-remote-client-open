@@ -9,10 +9,12 @@ class RobotGainSlider extends StatefulWidget {
     required this.label,
     required this.confirmed,
     required this.onApply,
+    this.shortcuts,
   });
   final String label;
   final double? confirmed;
   final ValueChanged<double>? onApply;
+  final Widget? shortcuts;
   @override
   State<RobotGainSlider> createState() => _RobotGainSliderState();
 }
@@ -40,6 +42,10 @@ class _RobotGainSliderState extends State<RobotGainSlider> {
       children: [
         Row(
           children: [
+            if (widget.shortcuts != null) ...[
+              widget.shortcuts!,
+              const SizedBox(width: 6),
+            ],
             Expanded(
               child: Text(
                 widget.label,

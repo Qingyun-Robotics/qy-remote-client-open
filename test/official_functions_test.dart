@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:d1_partner/src/official/functions_view.dart';
 import 'package:d1_partner/src/official/monitor_wall.dart';
-import 'package:d1_partner/src/official/patrol_dog_render.dart';
 import 'package:d1_partner/src/robot.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,7 +11,7 @@ class _Robot extends RobotSdk {
   @override
   bool get demo => true;
   @override
-  Future<String> version() async => '1.1.0';
+  Future<String> version() async => '1.3.0';
   int requests = 0, stops = 0, exits = 0;
   Completer<List<RobotDevice>>? pending;
   Completer<void>? stopped;
@@ -72,7 +71,8 @@ Future<_Robot> _show(WidgetTester t, {Size size = const Size(800, 390)}) async {
     ),
   );
   await _frame(t);
-  expect(find.text('机器人列表'), findsOneWidget);
+  expect(find.text('设备监控'), findsOneWidget);
+  expect(find.text('机器人列表'), findsNothing);
   expect(find.text('巡检一号'), findsOneWidget);
   return robot;
 }
@@ -92,21 +92,43 @@ void main() {
   for (final size in [
     const Size(320, 568),
     const Size(568, 270),
+    const Size(860, 390),
     const Size(1200, 800),
   ]) {
     testWidgets('设备详情、搜索、刷新和账号退出 $size', (t) async {
       final r = await _show(t, size: size);
-      expect(find.byType(PatrolDogRender), findsWidgets);
-      final list = t.widget<ReorderableListView>(
-        find.byType(ReorderableListView),
+      expect(find.byType(MonitorWall), findsOneWidget);
+      expect(find.byTooltip('返回设备列表'), findsNothing);
+      await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+      expect(find.text('设备管理'), findsOneWidget);
+      final product = find.descendant(
+        of: find.byKey(const Key('device-module')),
+        matching: find.byType(Image),
       );
       expect(
-        list.scrollDirection,
-        size.width < 580 ? Axis.vertical : Axis.horizontal,
+        (t.widget<Image>(product).image as AssetImage).assetName,
+        'assets/img/d1_module.png',
       );
-      await _tap(t, find.byKey(const Key('info-DEMO-D1-01')));
-      expect(find.text('设备管理'), findsOneWidget);
-      expect(find.text('设备资料'), findsOneWidget);
+      final frame = t.getSize(find.byKey(const Key('device-module')));
+      expect(t.widget<Image>(product).fit, BoxFit.cover);
+      expect(
+        t.getSize(product).aspectRatio,
+        closeTo(frame.aspectRatio.clamp(.95, 1882 / 836), .001),
+      );
+      if (size.height >= 320) {
+        expect(t.getRect(product).bottom, lessThanOrEqualTo(size.height));
+      }
+      expect(
+        t.getRect(product).top,
+        greaterThanOrEqualTo(t.getRect(find.byTooltip('复制序列号')).bottom),
+      );
+      expect(
+        t.getRect(product).bottom,
+        lessThan(t.getRect(find.text('备注')).top),
+      );
+      expect(find.text('设备信息'), findsOneWidget);
+      expect(find.text('具安1号'), findsOneWidget);
+      expect(find.text('D1'), findsNothing);
       expect(find.byType(TextField), findsNothing);
       expect(find.text('86%'), findsOneWidget);
       await _tap(t, find.byTooltip('关闭'));
@@ -114,14 +136,18 @@ void main() {
       await _tap(t, find.byTooltip('刷新设备'));
       expect(r.requests, 2);
       await _tap(t, find.byTooltip('搜索设备'));
-      final text = find.byKey(const Key('device-search'));
+      final text = find.byKey(const Key('monitor-search'));
       t.view.viewInsets = const FakeViewPadding(bottom: 210);
-      for (final input in [' 二号 ', '仓储', 'demo-d1-02']) {
+      for (final input in [' 二号 ', '仓储', 'demo-d1-02', 'Go2']) {
         await t.enterText(text, input);
         await t.pump();
         expect(find.text('巡检二号'), findsOneWidget);
         expect(find.text('巡检一号'), findsNothing);
       }
+      await t.enterText(text, '具安1号');
+      await t.pump();
+      expect(find.text('巡检一号'), findsOneWidget);
+      expect(find.text('巡检二号'), findsOneWidget);
       await t.enterText(text, '无此设备');
       await t.pump();
       expect(find.text('没有匹配的设备'), findsOneWidget);
@@ -131,7 +157,8 @@ void main() {
       expect(find.text('测试账号'), findsOneWidget);
       await t.ensureVisible(find.text('关于应用', skipOffstage: false));
       await _frame(t);
-      expect(find.text('SDK 版本　1.1.0'), findsOneWidget);
+      expect(find.text('具安远控'), findsOneWidget);
+      expect(find.text('SDK 版本　1.3.0'), findsOneWidget);
       await t.ensureVisible(find.text('退出登录', skipOffstage: false));
       await _frame(t);
       await _tap(t, find.text('退出登录'));
@@ -177,9 +204,9 @@ void main() {
     await _tap(t, find.byTooltip('搜索设备'));
     t.view.physicalSize = const Size(520, 235);
     await _frame(t);
-    await t.enterText(find.byKey(const Key('device-search')), '一号');
+    await t.enterText(find.byKey(const Key('monitor-search')), '一号');
     await _frame(t);
-    await _tap(t, find.byKey(const Key('info-DEMO-D1-01')));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
     expect(find.text('设备管理'), findsOneWidget);
     await t.pumpWidget(const SizedBox.shrink());
   });
@@ -187,9 +214,9 @@ void main() {
   testWidgets('从搜索进入完整监看，切后台时卸载视频并保留手动暂停', (t) async {
     await _show(t);
     await _tap(t, find.byTooltip('搜索设备'));
-    await t.enterText(find.byKey(const Key('device-search')), '一号');
+    await t.enterText(find.byKey(const Key('monitor-search')), '一号');
     await _frame(t);
-    await _tap(t, find.text('监看'));
+    await _tap(t, find.byTooltip('关闭搜索'));
     expect(find.byType(RobotVideo), findsNWidgets(2));
     await _tap(t, find.text('暂停监看'));
     expect(find.byType(RobotVideo), findsNothing);
@@ -204,7 +231,7 @@ void main() {
     }
     await t.binding.handlePopRoute();
     await _frame(t);
-    expect(find.byType(RobotVideo), findsNothing);
+    expect(find.byType(RobotVideo), findsNWidgets(2));
     expect(find.byType(TextField), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });
@@ -212,7 +239,6 @@ void main() {
   testWidgets('先卸载监看并等待 SDK 释放，再进入独占控制', (t) async {
     final r = await _show(t);
     r.stopped = Completer<void>();
-    await _tap(t, find.text('监看'));
     await _tap(t, find.byKey(const Key('monitor-DEMO-D1-01')));
     expect(find.text('进入设备控制？'), findsOneWidget);
     await _tap(t, find.text('进入控制'));
@@ -250,23 +276,23 @@ void main() {
 
   testWidgets('监看期间列表刷新失败，卸载视频并允许手动刷新', (t) async {
     final r = await _show(t);
-    await _tap(t, find.text('监看'));
     r.pending = Completer<List<RobotDevice>>();
     await t.pump(const Duration(seconds: 5));
     r.pending!.completeError(const RobotException('请求失败'));
     await _frame(t);
     expect(find.byType(RobotVideo, skipOffstage: false), findsNothing);
     expect(find.text('加载失败，请刷新或重新登录'), findsOneWidget);
+    expect(find.byIcon(Icons.settings_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.add_circle_outline), findsOneWidget);
     r.pending = null;
     await _tap(t, find.byTooltip('刷新设备'));
     expect(find.text('巡检一号'), findsOneWidget);
-    expect(find.byType(RobotVideo), findsNothing);
+    expect(find.byType(RobotVideo), findsNWidgets(2));
     await t.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('监看页可打开详情并跟踪最新状态，设备移除后清空资料', (t) async {
     final r = await _show(t);
-    await _tap(t, find.text('监看'));
     await _tap(t, find.byTooltip('刷新设备'));
     expect(r.requests, 2);
     await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
@@ -284,7 +310,12 @@ void main() {
       ),
     ]);
     await _frame(t);
-    expect(find.text('68%'), findsOneWidget);
+    expect(find.text('68%'), findsNothing);
+    expect(find.text('上装在线'), findsWidgets);
+    expect(find.text('机器狗型号'), findsOneWidget);
+    expect(find.text('上次识别'), findsOneWidget);
+    expect(find.text('智身 XG'), findsOneWidget);
+    expect(find.text('仅查看和监看'), findsOneWidget);
     expect(find.text('未连接'), findsOneWidget);
     r.pending = Completer<List<RobotDevice>>();
     await t.pump(const Duration(seconds: 5));
@@ -295,6 +326,13 @@ void main() {
     await _tap(t, find.byTooltip('关闭'));
     await t.pumpAndSettle();
     expect(find.text('当前账号没有设备'), findsOneWidget);
+    await _tap(t, find.byIcon(Icons.settings_outlined));
+    expect(find.text('退出登录'), findsOneWidget);
+    await _tap(t, find.byTooltip('关闭'));
+    await t.pumpAndSettle();
+    await _tap(t, find.byIcon(Icons.add_circle_outline));
+    await t.pumpAndSettle();
+    expect(find.text('绑定设备'), findsOneWidget);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
@@ -317,7 +355,6 @@ void main() {
     testWidgets('过期时卸载监看并撤销待处理的接管，已确认 $confirmed', (t) async {
       final r = await _show(t);
       r.pending = Completer<List<RobotDevice>>();
-      await _tap(t, find.text('监看'));
       await t.pump(const Duration(seconds: 5));
       await _tap(t, find.byKey(const Key('monitor-DEMO-D1-01')));
       if (confirmed) await _tap(t, find.text('进入控制'));
@@ -332,4 +369,71 @@ void main() {
       expect(r.stops, 0);
     });
   }
+
+  testWidgets('设备资料关联 Go2，缺少本机关联时阻止接管', (t) async {
+    final r = await _show(t, size: const Size(1000, 800));
+    final device = (await r.devices())[1];
+    const pending = RobotDevice(
+      sn: 'DEMO-D1-02',
+      name: '巡检二号',
+      online: true,
+      capabilities: {
+        'chassis': {
+          'driver': 'unitree_go2',
+          'model': 'Go2',
+          'hardwareSn': 'DEMO-GO2',
+          'generation': '2',
+          'state': 'waiting',
+          'needsKey': true,
+        },
+      },
+    );
+    expect(device.sameAttachment(pending), isTrue);
+    r.pending = Completer<List<RobotDevice>>()..complete([pending]);
+    await _tap(t, find.byTooltip('刷新设备'));
+    await _tap(t, find.text('巡检二号'));
+    await _tap(t, find.text('进入控制'));
+    expect(find.textContaining('请先在设备资料中关联'), findsOneWidget);
+    expect(r.stops, 0);
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-02')));
+    expect(find.text('宇树 Go2'), findsOneWidget);
+    expect(find.text('待授权'), findsOneWidget);
+    expect(find.text('未关联'), findsOneWidget);
+    await _tap(t, find.byKey(const Key('go2-authorize')));
+    expect(find.text('已关联'), findsOneWidget);
+    await _tap(t, find.byTooltip('关闭'));
+    await t.pumpAndSettle();
+    await _tap(t, find.text('巡检二号'));
+    await _tap(t, find.text('进入控制'));
+    await _frame(t);
+    expect(find.text('结束 巡检二号'), findsOneWidget);
+    expect(r.stops, 1);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('确认期间同一上装更换了机身，旧的确认不再有效', (t) async {
+    final r = await _show(t, size: const Size(1000, 800));
+    final previous = (await r.devices())[1];
+    r.pending = Completer<List<RobotDevice>>();
+    await _tap(t, find.byTooltip('刷新设备'));
+    await _tap(t, find.text('巡检二号'));
+    await _tap(t, find.text('进入控制'));
+    r.pending!.complete([
+      RobotDevice(
+        sn: previous.sn,
+        name: previous.name,
+        online: true,
+        capabilities: {
+          'chassis': {
+            ...previous.capabilities['chassis'] as Map,
+            'generation': '3',
+          },
+        },
+      ),
+    ]);
+    await _frame(t);
+    expect(find.text('设备当前不可用'), findsOneWidget);
+    expect(r.stops, 0);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
 }

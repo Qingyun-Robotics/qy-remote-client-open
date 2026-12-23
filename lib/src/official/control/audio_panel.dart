@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 
 import '../../robot.dart';
 import 'control_workspace.dart';
+import '../desktop_style.dart';
+import 'key_hint.dart';
 
 /// 由控制页承载滚动和急停。设备文件选择在设备列表中进行。
 class AudioPanel extends StatefulWidget {
@@ -46,7 +48,7 @@ class _AudioPanelState extends State<AudioPanel> {
   void initState() {
     super.initState();
     _loadPhrases();
-    _loadVoices();
+    if (!widget.robot.usesLan(widget.sn)) _loadVoices();
   }
 
   @override
@@ -236,32 +238,67 @@ class _AudioPanelState extends State<AudioPanel> {
           selected: _loop == loop,
           onSelected: _available ? (_) => setState(() => _loop = loop) : null,
           label: Text(loop ? '有限循环' : '单次'),
-        ),
+        ).withEnterHint(widget.robot.isDesktop),
       if (_loop) ...[
         _number('次数 2–1000', _count),
         _number('间隔秒数 0–3600', _interval),
-        const Text(
+        Text(
           '循环由设备执行，离开页面后仍可能继续。请在退出前停止。',
-          style: TextStyle(color: ControlWorkspace.danger, fontSize: 12),
+          style: TextStyle(
+            color: widget.robot.isDesktop
+                ? const Color(0xffff9186)
+                : ControlWorkspace.danger,
+            fontSize: 12,
+          ),
         ),
       ],
     ],
   );
 
+  void _sendDraft() {
+    if (!_available ||
+        _library ||
+        _editing != null ||
+        _text.value.composing.isValid && !_text.value.composing.isCollapsed)
+      return;
+    _speak(_text.text, draft: true);
+  }
+
+  Widget _draftField() {
+    final field = TextField(
+      controller: _text,
+      enabled: _available,
+      autofocus: widget.robot.isDesktop,
+      maxLength: 100,
+      textInputAction: TextInputAction.done,
+      decoration: InputDecoration(
+        hintText: _editing == null ? '输入要播报的文字' : '修改快捷语',
+        isDense: true,
+        border: const OutlineInputBorder(),
+      ),
+    );
+    if (!widget.robot.isDesktop) return field;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(
+          LogicalKeyboardKey.enter,
+          meta: true,
+          includeRepeats: false,
+        ): _sendDraft,
+        const SingleActivator(
+          LogicalKeyboardKey.enter,
+          control: true,
+          includeRepeats: false,
+        ): _sendDraft,
+      },
+      child: field,
+    );
+  }
+
   Widget _speech() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      TextField(
-        controller: _text,
-        enabled: _available,
-        maxLength: 100,
-        textInputAction: TextInputAction.done,
-        decoration: InputDecoration(
-          hintText: _editing == null ? '输入要播报的文字' : '修改快捷语',
-          isDense: true,
-          border: const OutlineInputBorder(),
-        ),
-      ),
+      _draftField(),
       Wrap(
         alignment: WrapAlignment.end,
         spacing: 8,
@@ -276,18 +313,31 @@ class _AudioPanelState extends State<AudioPanel> {
                     })
                   : null,
               child: const Text('取消修改'),
-            ),
+            ).withEnterHint(widget.robot.isDesktop),
           TextButton(
             onPressed: _available && _phrases != null ? _storePhrase : null,
             child: Text(_editing == null ? '存为快捷语' : '保存修改'),
-          ),
+          ).withEnterHint(widget.robot.isDesktop),
           if (_editing == null)
             FilledButton.icon(
               onPressed: _available
                   ? () => _speak(_text.text, draft: true)
                   : null,
               icon: const Icon(Icons.send_rounded, size: 16),
-              label: const Text('发送'),
+              label: widget.robot.isDesktop && !widget.robot.isPhoneConsole
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('发送'),
+                        const SizedBox(width: 6),
+                        KeyHint(
+                          Theme.of(context).platform == TargetPlatform.macOS
+                              ? 'Cmd Enter'
+                              : 'Ctrl Enter',
+                        ),
+                      ],
+                    )
+                  : const Text('发送'),
             ),
         ],
       ),
@@ -305,7 +355,7 @@ class _AudioPanelState extends State<AudioPanel> {
                 onSelected: _available
                     ? (_) => setState(() => _voice = voice)
                     : null,
-              ),
+              ).withEnterHint(widget.robot.isDesktop),
           ],
         ),
       if (_phrases != null) ...[
@@ -325,7 +375,7 @@ class _AudioPanelState extends State<AudioPanel> {
                     })
                   : null,
               child: Text(_manage ? '完成' : '管理快捷语'),
-            ),
+            ).withEnterHint(widget.robot.isDesktop),
           ],
         ),
         if (_phrases!.isEmpty) const Text('将常用内容存为快捷语，方便下次播报。'),
@@ -344,7 +394,7 @@ class _AudioPanelState extends State<AudioPanel> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   onPressed: _available ? () => _speak(text) : null,
-                ),
+                ).withEnterHint(widget.robot.isDesktop),
             ],
           ),
       ],
@@ -364,14 +414,14 @@ class _AudioPanelState extends State<AudioPanel> {
               tooltip: '上移',
               onPressed: edit && i > 0 ? () => _movePhrase(i, -1) : null,
               icon: const Icon(Icons.arrow_upward),
-            ),
+            ).withEnterHint(widget.robot.isDesktop),
             IconButton(
               tooltip: '下移',
               onPressed: edit && i + 1 < _phrases!.length
                   ? () => _movePhrase(i, 1)
                   : null,
               icon: const Icon(Icons.arrow_downward),
-            ),
+            ).withEnterHint(widget.robot.isDesktop),
             IconButton(
               tooltip: '编辑快捷语',
               onPressed: edit
@@ -383,7 +433,7 @@ class _AudioPanelState extends State<AudioPanel> {
                     })
                   : null,
               icon: const Icon(Icons.edit_outlined),
-            ),
+            ).withEnterHint(widget.robot.isDesktop),
             _delete(id, edit, () => _save([..._phrases!]..removeAt(i))),
           ],
         ),
@@ -398,16 +448,20 @@ class _AudioPanelState extends State<AudioPanel> {
         tooltip: '删除',
         onPressed: enabled ? () => setState(() => _confirmDelete = id) : null,
         icon: const Icon(Icons.delete_outline),
-      );
+      ).withEnterHint(widget.robot.isDesktop);
     }
     return Wrap(
       children: [
         TextButton(
           onPressed: () => setState(() => _confirmDelete = null),
           child: const Text('取消'),
-        ),
+        ).withEnterHint(widget.robot.isDesktop),
         TextButton(
-          style: TextButton.styleFrom(foregroundColor: ControlWorkspace.danger),
+          style: TextButton.styleFrom(
+            foregroundColor: widget.robot.isDesktop
+                ? const Color(0xffff9186)
+                : ControlWorkspace.danger,
+          ),
           onPressed: enabled
               ? () {
                   setState(() => _confirmDelete = null);
@@ -415,7 +469,7 @@ class _AudioPanelState extends State<AudioPanel> {
                 }
               : null,
           child: const Text('确认删除'),
-        ),
+        ).withEnterHint(widget.robot.isDesktop),
       ],
     );
   }
@@ -430,7 +484,7 @@ class _AudioPanelState extends State<AudioPanel> {
         ? '已保存到设备'
         : '等待保存';
     return Card.outlined(
-      color: ControlWorkspace.surface,
+      color: widget.robot.isDesktop ? consoleSurface : ControlWorkspace.surface,
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(
@@ -438,14 +492,20 @@ class _AudioPanelState extends State<AudioPanel> {
           children: [
             Text(
               clip.name,
-              style: const TextStyle(
-                color: ControlWorkspace.text,
+              style: TextStyle(
+                color: widget.robot.isDesktop
+                    ? Colors.white
+                    : ControlWorkspace.text,
                 fontWeight: FontWeight.w600,
               ),
             ),
             Text(
               '$state  ·  ${_mb(clip.size)} MB',
-              style: const TextStyle(color: ControlWorkspace.textMuted),
+              style: TextStyle(
+                color: widget.robot.isDesktop
+                    ? Colors.white70
+                    : ControlWorkspace.textMuted,
+              ),
             ),
             Wrap(
               spacing: 6,
@@ -461,7 +521,7 @@ class _AudioPanelState extends State<AudioPanel> {
                           )
                         : null,
                     child: const Text('保存到设备'),
-                  ),
+                  ).withEnterHint(widget.robot.isDesktop),
                 FilledButton.tonalIcon(
                   icon: const Icon(Icons.play_arrow_rounded),
                   label: const Text('播放'),
@@ -477,7 +537,7 @@ class _AudioPanelState extends State<AudioPanel> {
                           reload: true,
                         )
                       : null,
-                ),
+                ).withEnterHint(widget.robot.isDesktop),
                 _delete(
                   'clip-${clip.id}',
                   _available && !_loading,
@@ -518,7 +578,7 @@ class _AudioPanelState extends State<AudioPanel> {
               tooltip: '刷新音频库',
               icon: const Icon(Icons.refresh),
               onPressed: _available && !_loading ? _loadLibrary : null,
-            ),
+            ).withEnterHint(widget.robot.isDesktop),
           ],
         ),
         if (_loading) const LinearProgressIndicator(),
@@ -538,7 +598,10 @@ class _AudioPanelState extends State<AudioPanel> {
         runSpacing: 4,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          for (final library in [false, true])
+          for (final library in [
+            false,
+            if (!widget.robot.usesLan(widget.sn)) true,
+          ])
             ChoiceChip(
               label: Text(library ? '设备音频库' : '文字播报'),
               selected: library == _library,
@@ -552,10 +615,12 @@ class _AudioPanelState extends State<AudioPanel> {
                       if (library) _loadLibrary();
                     }
                   : null,
-            ),
+            ).withEnterHint(widget.robot.isDesktop),
           TextButton.icon(
             style: TextButton.styleFrom(
-              foregroundColor: ControlWorkspace.danger,
+              foregroundColor: widget.robot.isDesktop
+                  ? const Color(0xffff9186)
+                  : ControlWorkspace.danger,
             ),
             onPressed: _canStop
                 ? () => _run(
@@ -568,7 +633,7 @@ class _AudioPanelState extends State<AudioPanel> {
                 : null,
             icon: const Icon(Icons.stop_circle_outlined, size: 18),
             label: Text(_library ? '停止播放' : '停止播报'),
-          ),
+          ).withEnterHint(widget.robot.isDesktop),
         ],
       ),
       if (_notice != null)
@@ -576,7 +641,11 @@ class _AudioPanelState extends State<AudioPanel> {
           padding: const EdgeInsets.only(top: 4),
           child: Text(
             _notice!,
-            style: const TextStyle(color: ControlWorkspace.accent),
+            style: TextStyle(
+              color: widget.robot.isDesktop
+                  ? consoleAccent
+                  : ControlWorkspace.accent,
+            ),
           ),
         ),
       const SizedBox(height: 8),

@@ -19,10 +19,11 @@ class RobotOtaTask {
     required this.version,
     required this.status,
     required this.progress,
+    this.notes = '',
     this.updatedAt,
     this.lastReportedAt,
   });
-  final String id, version, status;
+  final String id, version, status, notes;
   final int progress;
   final DateTime? updatedAt, lastReportedAt;
 
@@ -93,6 +94,7 @@ class RobotOtaStatus {
               version: item['version'] as String,
               status: item['status'] as String,
               progress: item['progress'] as int,
+              notes: (item['notes'] as String? ?? '').trim(),
               updatedAt: DateTime.tryParse(item['updatedAt'] as String? ?? ''),
               lastReportedAt: DateTime.tryParse(
                 item['lastReportedAt'] as String? ?? '',
@@ -112,11 +114,11 @@ final _sampleUpdates = Expando<Map<String, _DemoUpdate>>();
 class _DemoUpdate {
   static const target = RobotRelease(
     id: 'demo-update',
-    version: '1.1.0',
+    version: '0.1.23',
     size: 8388608,
   );
   final history = <RobotOtaTask>[];
-  String installed = '1.0.0';
+  String installed = '0.1.22';
   DateTime? started;
 
   RobotOtaStatus read(bool online) {
@@ -135,6 +137,7 @@ class _DemoUpdate {
         id: start.microsecondsSinceEpoch.toString(),
         version: target.version,
         status: phase,
+        notes: '演示升级。上装网络地址变化后自动恢复局域网直连服务。',
         progress: percent,
         updatedAt: now,
         lastReportedAt: now,
@@ -157,7 +160,7 @@ class _DemoUpdate {
 }
 
 extension DeviceTools on RobotSdk {
-  /// 仅在本机按账号保存显示偏好。列表中的设备仍由当前授权结果决定。
+  /// 兼容旧版本机别名，只用于用户主动改名时的建议。
   Future<Map<String, String>> readDeviceAliases() async {
     final raw = await readPreferences('aliases');
     if (raw == null || raw.isEmpty) return {};
@@ -193,7 +196,7 @@ extension DeviceTools on RobotSdk {
 
   RobotDevice _sampleDevice(String sn) {
     final item = _demoDevices
-        .where((d) => d.sn == sn && d.supportsControl)
+        .where((d) => d.sn == sn && d.supportsMaintenance)
         .firstOrNull;
     if (item == null) throw const RobotException('此设备没有维护权限');
     return item;
@@ -240,6 +243,26 @@ extension DeviceTools on RobotSdk {
       'remark': remark,
       'confirmed': confirmed,
     });
+  }
+
+  /// Only the device name is writable here. Binding and remark changes
+  /// stay on the separate administrative path.
+  Future<void> renameDevice(String sn, String value) async {
+    _requireDeviceAccess(sn);
+    final name = value.trim();
+    if (name.isEmpty ||
+        name.length > 100 ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(name)) {
+      throw const RobotException('设备名称应为 1 至 100 个字符，不能包含换行或控制字符');
+    }
+    if (demo) return updateDevice(sn, name: name, confirmed: true);
+    if (await _feature('deviceRename', {
+          'sn': sn,
+          'name': name,
+          'confirmed': true,
+        }) !=
+        true)
+      throw const RobotException('设备名称未确认，请刷新后重试');
   }
 
   /// 省略某字段会保留原值。空备注用于清除，名称不能为空。
@@ -353,6 +376,7 @@ extension DeviceTools on RobotSdk {
         id: task.id,
         version: task.version,
         status: 'cancelled',
+        notes: task.notes,
         progress: task.progress,
         updatedAt: DateTime.now(),
       );

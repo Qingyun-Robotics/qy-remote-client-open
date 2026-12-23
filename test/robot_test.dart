@@ -15,6 +15,13 @@ class _NetworkRobot extends _ChannelRobot {
   bool get networkAdmin => true;
 }
 
+class _AdminRobot extends _NetworkRobot {
+  @override
+  bool get deviceAdmin => true;
+  @override
+  bool get otaAdmin => true;
+}
+
 void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
@@ -40,6 +47,61 @@ void main() {
   });
 
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+  test('恢复登录只传服务地址和当前维护权限，成功后开放账号接口', () async {
+    robot = _AdminRobot();
+    replies['restoreLogin'] = ' operator ';
+    expect(await robot.restoreLogin(), 'operator');
+    expect(calls.single.arguments, {
+      'endpoint': const String.fromEnvironment('QY_SERVER'),
+      'deviceAdmin': true,
+      'networkAdmin': true,
+      'otaAdmin': true,
+    });
+    expect(await robot.devices(), isEmpty);
+    expect(methods(), ['restoreLogin', 'devices']);
+  });
+
+  test('没有保存会话和失效会话均禁止请求设备，临时错误可以重试', () async {
+    expect(await robot.restoreLogin(), isNull);
+    expect(calls.single.arguments, {
+      'endpoint': const String.fromEnvironment('QY_SERVER'),
+    });
+    await expectLater(robot.devices(), expired);
+    replies['restoreLogin'] = PlatformException(code: 'EXPIRED');
+    await expectLater(robot.restoreLogin(), expired);
+    replies['restoreLogin'] = PlatformException(code: 'FAILED');
+    await expectLater(robot.restoreLogin(), throwsA(isA<RobotException>()));
+    await expectLater(robot.devices(), expired);
+    replies['restoreLogin'] = 'operator';
+    expect(await robot.restoreLogin(), 'operator');
+    expect(await robot.devices(), isEmpty);
+    expect(methods(), [...List.filled(4, 'restoreLogin'), 'devices']);
+  });
+
+  test('并发恢复只调用一次，迟到的响应无法恢复已注销的账号', () async {
+    final delayed = Completer<String>();
+    replies['restoreLogin'] = delayed.future;
+    final first = robot.restoreLogin();
+    final second = robot.restoreLogin();
+    await robot.logout();
+    delayed.complete('operator');
+    expect(await first, isNull);
+    expect(await second, isNull);
+    await expectLater(robot.devices(), expired);
+    expect(methods(), ['restoreLogin', 'logout']);
+  });
+
+  test('恢复时旧请求迟到的失效通知不能覆盖新的手动登录', () async {
+    final delayed = Completer<String>();
+    replies['restoreLogin'] = delayed.future;
+    final first = robot.restoreLogin();
+    await robot.login('operator', 'sample');
+    delayed.completeError(PlatformException(code: 'EXPIRED'));
+    expect(await first, isNull);
+    expect(await robot.devices(), isEmpty);
+    expect(methods(), ['restoreLogin', 'login', 'devices']);
+  });
 
   test('版本自检无需登录，未安装插件时给出中文提示', () async {
     replies['version'] = 'test-1.0';
@@ -118,7 +180,28 @@ void main() {
     await robot.move(drive);
     await robot.stop();
     expect(methods(), ['move', 'stop']);
-    expect(calls[0].arguments, {'axes': drive});
+    expect(calls[0].arguments, {'axes': drive, 'videoEpoch': 0});
+  });
+
+  test('只用控制页已接收的画面序号发令，读取到迟到状态不会自动改变序号', () async {
+    const drive = [0.0, .25, 0.0, 0.0];
+    robot.controlVideoEpoch = 8;
+    replies['status'] = {'ready': true, 'video': true, 'videoEpoch': 9};
+    await robot.status();
+    await robot.move(drive);
+    await robot.action('stand');
+    await robot.mic(true);
+    await robot.mic(false);
+    await robot.stop();
+    await robot.emergency();
+    await robot.leave();
+    expect(calls[1].arguments, {'axes': drive, 'videoEpoch': 8});
+    expect(calls[2].arguments, {'name': 'stand', 'value': '', 'videoEpoch': 8});
+    expect(calls[3].arguments, {'enabled': true, 'videoEpoch': 8});
+    expect(calls[4].arguments, {'enabled': false});
+    expect(calls[5].arguments, isEmpty);
+    expect(calls[6].arguments, isEmpty);
+    expect(robot.controlVideoEpoch, 0);
   });
 
   test('无效分量先等待停止完成，再报告异常，禁止转发运动', () async {
@@ -169,8 +252,12 @@ void main() {
       'devices',
       'logout',
     ]);
-    expect(calls[3].arguments, {'enabled': true});
-    expect(calls[4].arguments, {'name': 'speak', 'value': '测试播报'});
+    expect(calls[3].arguments, {'enabled': true, 'videoEpoch': 0});
+    expect(calls[4].arguments, {
+      'name': 'speak',
+      'value': '测试播报',
+      'videoEpoch': 0,
+    });
     expect(calls[5].arguments, {'enabled': false});
   });
 

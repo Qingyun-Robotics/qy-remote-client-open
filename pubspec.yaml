@@ -1,7 +1,7 @@
 name: d1_partner
 description: Android robot SDK integration and editable Flutter screens
 publish_to: none
-version: 1.3.0+4
+version: 2.2.0+126
 environment:
   sdk: '>=3.12.0 <4.0.0'
 dependencies:
@@ -14,4 +14,5 @@ flutter:
   uses-material-design: true
   assets:
     - assets/img/patrol_dog_render.png
+    - assets/img/d1_module.png
     - docs/licenses/

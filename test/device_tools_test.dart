@@ -11,6 +11,38 @@ class _DemoRobot extends RobotSdk {
   bool get demo => true;
 }
 
+class _WithApp extends _DemoRobot implements SoftwareUpdater {
+  @override
+  SoftwareUpdater get appUpdater => this;
+  @override
+  String get instructions => '测试安装';
+  @override
+  String get platformLabel => '安卓';
+  bool installed = false;
+  @override
+  Future<SoftwareRelease> current() async =>
+      const SoftwareRelease('2.2.0', 102, 0);
+  @override
+  Future<SoftwareRelease> check({bool refresh = false}) async =>
+      const SoftwareRelease('2.2.0', 103, 2048);
+  @override
+  Future<String> install(
+    SoftwareRelease release,
+    void Function(double) progress,
+    bool Function() canOpen,
+  ) async {
+    expect(canOpen(), isTrue);
+    progress(1);
+    installed = true;
+    return '等待系统确认';
+  }
+}
+
+class _DesktopPanel extends _WithApp {
+  @override
+  bool get isDesktop => true;
+}
+
 class _ChangingRobot extends _DemoRobot {
   bool expired = false, revoked = false;
   @override
@@ -19,6 +51,53 @@ class _ChangingRobot extends _DemoRobot {
     if (revoked) return [];
     return super.devices();
   }
+}
+
+class _TemperatureRobot extends _DemoRobot {
+  _TemperatureRobot({
+    this.bound = true,
+    this.cpu = 56.4,
+    this.maintenance = true,
+  });
+  final bool maintenance;
+  final links = <String>[];
+  @override
+  Future<Go2Link> go2Authorize(String sn) async {
+    links.add('edit $sn');
+    return const Go2Link(linked: true, hardwareSn: 'mock-local');
+  }
+
+  @override
+  Future<Go2Link> go2Status(String sn) async {
+    links.add('read $sn');
+    return const Go2Link(linked: false, hardwareSn: '');
+  }
+
+  final bool bound;
+  final double? cpu;
+  @override
+  Future<List<RobotDevice>> devices() async => [
+    RobotDevice(
+      sn: 'DEMO-THERMAL',
+      name: '温度测试',
+      online: true,
+      capabilities: {
+        'maintenance': maintenance,
+        'boardTemperature': 61.1,
+        'cpuTemperature': cpu,
+        'temperature': 43,
+        'chassis': {
+          'driver': 'unitree_go2',
+          'model': 'Go2',
+          'state': 'waiting',
+          'generation': 'test',
+          'actions': <String>[],
+          'boardBound': bound,
+          'needsKey': !bound,
+        },
+      },
+    ),
+  ];
 }
 
 class _ReadOnlyRobot extends _DemoRobot {
@@ -41,6 +120,51 @@ class _ChannelRobot extends RobotSdk {
   bool get deviceAdmin => true;
   @override
   bool get otaAdmin => true;
+}
+
+class _HistoryRobot extends _ChannelRobot {
+  static const sn = 'TESTD1000000001';
+  static const notes =
+      '智能风扇改为按上装 CPU 大小核的最高温度调节。\n60℃ 开启，50℃ 关闭，中间保持原状态。保留已设置的风扇模式。';
+
+  @override
+  Future<List<RobotDevice>> devices() async => [
+    const RobotDevice(
+      sn: sn,
+      name: '测试上装',
+      online: false,
+      capabilities: {'maintenance': true},
+    ),
+  ];
+
+  @override
+  Future<dynamic> invokePlatform(
+    String method,
+    Map<String, Object> args,
+  ) async {
+    if (method != 'deviceOtaStatus') return null;
+    return {
+      'currentVersion': '0.1.18',
+      'ready': true,
+      'releases': [],
+      'tasks': [
+        {
+          'id': 'new',
+          'version': '0.1.18',
+          'status': 'succeeded',
+          'progress': 100,
+          'notes': '  $notes  ',
+        },
+        {
+          'id': 'old',
+          'version': '0.1.17',
+          'status': 'failed',
+          'progress': 24,
+          'message': 'internal diagnostics',
+        },
+      ],
+    };
+  }
 }
 
 Future<void> _open(
@@ -86,79 +210,66 @@ Future<void> _tap(WidgetTester t, Finder target) async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('本机别名按账号及设备隔离，原名可独立编辑，监看和接管传递显示名', (t) async {
+  testWidgets('设备管理沿用监控页接管确认，打开资料不会接管', (t) async {
+    await _open(t, _DemoRobot());
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+    expect(find.text('进入控制'), findsNothing);
+    await _tap(t, find.text('申请控制'));
+    await _tap(t, find.text('进入控制'));
+    expect(find.text('控制 巡检一号 · 巡检一号'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('桌面设备维护首屏提供配网和 OTA，检查连接不写入', (t) async {
+    await _open(t, _DesktopPanel(), size: const Size(1280, 800));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+    expect(find.text('蓝牙配网能力'), findsNothing);
+    expect(find.text('机器人升级'), findsNothing);
+    expect(t.getBottomRight(find.text('蓝牙配网')).dy, lessThan(800));
+    await _tap(t, find.text('蓝牙配网'));
+    await _tap(t, find.text('检查连接'));
+    expect(find.text('离线演示 · 已连接 Wi-Fi'), findsOneWidget);
+    await _tap(t, find.text('关闭'));
+    await _tap(t, find.text('OTA 升级'));
+    expect(find.text('上装固件'), findsOneWidget);
+    expect(find.text('控制软件'), findsOneWidget);
+    expect(find.text('检查更新'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('旧别名只作建议，设备改名后监控和控制页使用同步名称', (t) async {
     final robot = _DemoRobot();
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const channel = MethodChannel('com.qyrobot.sdk/v1');
-    final prefs = <String, String>{};
     messenger.setMockMethodCallHandler(channel, (call) async {
-      final key = '${call.arguments["demo"]}/${call.arguments["key"]}';
-      if (call.method == 'readPreferences') return prefs[key];
-      if (call.method == 'writePreferences') {
-        prefs[key] = call.arguments['value'] as String;
-        return null;
+      if (call.method == 'readPreferences' &&
+          call.arguments['key'] == 'aliases') {
+        return '{"DEMO-D1-01":"老别名"}';
       }
-      throw StateError('本机别名不应发起服务端调用');
+      return null;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     await _open(t, robot);
-    final detail = find.byKey(const Key('info-DEMO-D1-01'));
-    final aliasButton = find.byKey(const Key('edit-alias'));
-    await _tap(t, detail);
-    await _tap(t, aliasButton);
-    await t.enterText(find.byKey(const Key('device-alias')), ' 西门岗 ');
-    await _tap(t, find.text('保存别名'));
-    expect(find.text('西门岗'), findsOneWidget);
     expect(find.text('巡检一号'), findsOneWidget);
-    expect((await robot.devices()).first.name, '巡检一号');
-    expect(await robot.readDeviceAliases(), {'DEMO-D1-01': '西门岗'});
-    await _tap(t, find.text('编辑资料'));
-    final name = find.byKey(const Key('device-name'));
-    expect(t.widget<TextField>(name).controller!.text, '巡检一号');
-    await t.enterText(name, '新设备名');
-    await _tap(t, find.text('保存修改'));
-    await _tap(t, find.text('确认保存'));
-    expect(find.text('西门岗'), findsOneWidget);
-    expect(find.text('新设备名'), findsOneWidget);
+    expect(find.text('老别名'), findsNothing);
+    final before = (await robot.devices()).first;
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+    await _tap(t, find.byKey(const Key('edit-device-name')));
+    await _tap(t, find.text('使用旧别名「老别名」'));
+    final field = find.byKey(const Key('device-rename'));
+    expect(t.widget<TextField>(field).controller!.text, '老别名');
+    await t.enterText(field, ' 西门岗 ');
+    await _tap(t, find.text('保存名称'));
+    final after = (await robot.devices()).first;
+    expect(after.name, '西门岗');
+    expect(after.remark, before.remark);
     await _tap(t, find.byTooltip('关闭'));
     await _tap(t, find.byTooltip('刷新设备'));
     expect(find.text('西门岗'), findsOneWidget);
-    expect(find.text('巡检二号'), findsOneWidget);
-    await _tap(t, find.byTooltip('搜索设备'));
-    final search = find.byKey(const Key('device-search'));
-    for (final query in ['西门岗', '新设备名']) {
-      await t.enterText(search, query);
-      await t.pumpAndSettle();
-      expect(
-        find
-            .text('西门岗', findRichText: false)
-            .evaluate()
-            .where((x) => x.widget is Text),
-        hasLength(1),
-      );
-      expect(find.text('巡检二号'), findsNothing);
-    }
-    await _tap(t, find.byTooltip('关闭搜索'));
-    await _tap(t, find.byTooltip('监看'));
-    expect(find.text('西门岗'), findsOneWidget);
     await _tap(t, find.byKey(const Key('monitor-DEMO-D1-01')));
     await _tap(t, find.text('进入控制'));
-    expect(find.text('控制 西门岗 · 新设备名'), findsOneWidget);
-    await t.pumpWidget(const SizedBox.shrink());
-    await robot.logout();
-    await _open(t, robot, account: 'second');
-    expect(find.text('西门岗'), findsNothing);
-    expect(find.text('巡检一号'), findsOneWidget);
-    await t.pumpWidget(const SizedBox.shrink());
-    await robot.logout();
-    await _open(t, robot);
-    expect(find.text('西门岗'), findsOneWidget);
-    await _tap(t, detail);
-    await _tap(t, aliasButton);
-    await _tap(t, find.text('清除别名'));
-    expect(await robot.readDeviceAliases(), isEmpty);
-    expect(find.text('西门岗'), findsNothing);
+    expect(find.text('控制 西门岗 · 西门岗'), findsOneWidget);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
@@ -166,7 +277,7 @@ void main() {
     testWidgets('配网过程中撤销设备或登录权限，自动关闭配网弹窗（过期 $expired）', (t) async {
       final robot = _ChangingRobot();
       await _open(t, robot);
-      await _tap(t, find.byKey(const Key('info-DEMO-D1-01')));
+      await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
       await _tap(t, find.text('蓝牙配网'));
       expect(find.text('模拟配网'), findsOneWidget);
       robot.expired = expired;
@@ -212,7 +323,7 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     await _open(t, robot);
-    await _tap(t, find.byKey(const Key('info-$sn')));
+    await _tap(t, find.byKey(const Key('monitor-info-$sn')));
     await _tap(t, find.text('上传音频'));
     expect(calls, 0);
     await t.tap(find.text('确认上传'));
@@ -287,6 +398,7 @@ void main() {
     await robot.cancelOta(sn, active.tasks.first.id, confirmed: true);
     final done = await robot.otaStatus(sn);
     expect(done.tasks.first.status, 'cancelled');
+    expect(done.tasks.first.notes, active.tasks.first.notes);
     expect(done.hasActiveTask, isFalse);
     expect(
       const RobotOtaTask(
@@ -359,7 +471,7 @@ void main() {
     expect(calls[6].arguments['activationCodeAction'], 'reuse');
   });
 
-  testWidgets('绑定仅使用模拟设备，取消确认不写入，解绑后返回列表', (t) async {
+  testWidgets('绑定仅使用模拟设备，取消确认不写入，解绑后返回监控', (t) async {
     final robot = _DemoRobot();
     await _open(t, robot);
     await _tap(t, find.byTooltip('绑定设备'));
@@ -371,28 +483,119 @@ void main() {
     await _tap(t, find.text('确认绑定'));
     expect((await robot.devices()).length, 4);
     final first = (await robot.devices()).first;
-    await _tap(t, find.byKey(Key('info-${first.sn}')));
+    await _tap(t, find.byKey(Key('monitor-info-${first.sn}')));
     await _tap(t, find.text('解绑设备'));
     expect(find.byKey(const Key('device-secret')), findsNothing);
     await _tap(t, find.text('解绑'));
     await _tap(t, find.text('确认解绑'));
     expect((await robot.devices()).length, 3);
-    expect(find.text('机器人列表'), findsOneWidget);
+    expect(find.text('设备监控'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final width in [320.0, 1440.0]) {
+    testWidgets('升级记录显示对应版本的多行说明，旧记录可无说明 ($width)', (t) async {
+      await _open(t, _HistoryRobot(), size: Size(width, 860));
+      await _tap(t, find.byKey(const Key('monitor-info-${_HistoryRobot.sn}')));
+      await _tap(t, find.text('OTA 升级'));
+      expect(find.text('暂无已批准的新版本'), findsOneWidget);
+      expect(find.text('更新说明'), findsNWidgets(2));
+      expect(find.text(_HistoryRobot.notes), findsOneWidget);
+      expect(find.text('暂无更新说明'), findsOneWidget);
+      expect(find.text('internal diagnostics'), findsNothing);
+      expect(find.text('更新上装'), findsNothing);
+      await t.ensureVisible(find.text(_HistoryRobot.notes));
+      await t.pumpAndSettle();
+      expect(
+        t.getBottomLeft(find.text(_HistoryRobot.notes)).dy,
+        lessThan(t.getTopLeft(find.textContaining('0.1.17 ·')).dy),
+      );
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('控制端和上装共用升级入口，软件安装须确认', (t) async {
+    final robot = _WithApp();
+    await _open(t, robot, size: const Size(320, 568));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+    await _tap(t, find.text('OTA 升级'));
+    expect(find.text('控制软件'), findsOneWidget);
+    expect(find.text('安卓'), findsOneWidget);
+    expect(find.text('上装固件'), findsOneWidget);
+    expect(find.text('升级记录'), findsOneWidget);
+    await _tap(t, find.text('更新控制软件'));
+    expect(robot.installed, isFalse);
+    await _tap(t, find.text('下载并安装'));
+    expect(robot.installed, isTrue);
+    expect(find.text('等待系统确认'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+  for (final width in [360.0, 1440.0]) {
+    testWidgets('已关联的 Go2 可主动配置，打开信息页不读本机凭据 ($width)', (t) async {
+      final robot = _TemperatureRobot();
+      await _open(t, robot, size: Size(width, 780));
+      await _tap(t, find.byKey(const Key('monitor-info-DEMO-THERMAL')));
+      expect(robot.links, isEmpty);
+      expect(find.text('已保存在上装'), findsOneWidget);
+      await _tap(t, find.byKey(const Key('go2-authorize')));
+      expect(robot.links, ['edit DEMO-THERMAL']);
+      expect(find.text('已保存在上装'), findsOneWidget);
+      expect(find.text('配置'), findsOneWidget);
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('只读 Go2 可查看上装关联但不显示配置', (t) async {
+    final robot = _TemperatureRobot(maintenance: false);
+    await _open(t, robot);
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-THERMAL')));
+    expect(find.text('已保存在上装'), findsOneWidget);
+    expect(find.byKey(const Key('go2-authorize')), findsNothing);
+    expect(robot.links, isEmpty);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Go2 待接管可见机身温度，上装显示 CPU 最高温度且不重复', (t) async {
+    await _open(t, _TemperatureRobot(), size: const Size(1440, 870));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-THERMAL')));
+    expect(find.text('上装 CPU 温度'), findsOneWidget);
+    expect(find.text('56.4°C'), findsOneWidget);
+    expect(find.text('43.0°C'), findsOneWidget);
+    expect(find.text('61.1°C'), findsNothing);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Go2 未关联不显示过期机身温度，CPU 缺失不拿 SoC 代替', (t) async {
+    await _open(
+      t,
+      _TemperatureRobot(bound: false, cpu: null),
+      size: const Size(360, 680),
+    );
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-THERMAL')));
+    expect(find.text('上装 CPU 温度'), findsOneWidget);
+    expect(find.text('43.0°C'), findsNothing);
+    expect(find.text('61.1°C'), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('小屏资料编辑、升级确认与取消任务', (t) async {
     final robot = _DemoRobot();
     await _open(t, robot, size: const Size(320, 568));
-    await _tap(t, find.byKey(const Key('info-DEMO-D1-01')));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+    expect(find.text('更多信息'), findsNothing);
+    expect(find.byType(ExpansionTile), findsNothing);
+    expect(find.text('上装 CPU 温度'), findsOneWidget);
+    expect(find.text('CPU 最高温度'), findsNothing);
+    expect(find.text('45.3°C'), findsOneWidget);
     expect(find.text('4 路'), findsOneWidget);
     await _tap(t, find.text('编辑资料'));
     await t.enterText(find.byKey(const Key('device-name')), '巡检西门');
     await _tap(t, find.text('保存修改'));
     await _tap(t, find.text('确认保存'));
     expect((await robot.devices()).first.name, '巡检西门');
-    await _tap(t, find.text('机器人升级'));
-    await _tap(t, find.text('更新机器人'));
+    await _tap(t, find.text('OTA 升级'));
+    await _tap(t, find.text('更新上装'));
     await _tap(t, find.text('确认更新'));
     await _tap(t, find.text('取消任务'));
     await _tap(t, find.text('确认取消任务'));
@@ -404,11 +607,11 @@ void main() {
     await _open(t, _ReadOnlyRobot(), size: const Size(768, 380));
     final card = t.widget<InkWell>(find.byKey(const Key('control-DEMO-RO')));
     expect(card.onTap, isNull);
-    await _tap(t, find.byKey(const Key('info-DEMO-RO')));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-RO')));
     expect(find.text('X9'), findsOneWidget);
     expect(find.text('编辑资料'), findsNothing);
     expect(find.text('解绑设备'), findsNothing);
-    expect(find.text('机器人升级'), findsNothing);
+    expect(find.text('OTA 升级'), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });
 }

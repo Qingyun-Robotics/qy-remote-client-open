@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import 'control_glass.dart';
 import 'control_workspace.dart';
 
-/// 初次触摸建立原点，拖动后才发出指令。右侧仅接收水平位移。
+/// 在圆盘内按下建立原点，滑出后仍跟踪同一触点。右侧仅接收水平位移。
 class FloatingJoystick extends StatefulWidget {
   const FloatingJoystick({
     super.key,
@@ -16,13 +16,17 @@ class FloatingJoystick extends StatefulWidget {
     required this.horizontalOnly,
     required this.onChanged,
     required this.onEnd,
+    this.shortcuts = const [],
+    this.desktop = false,
   });
+  final bool desktop;
   final String label;
   final int? pointer;
   final Offset value;
   final bool horizontalOnly;
   final void Function(int id, Offset value, bool start) onChanged;
   final void Function(int id, bool cancelled) onEnd;
+  final List<(Alignment, Widget)> shortcuts;
 
   @override
   State<FloatingJoystick> createState() => _FloatingJoystickState();
@@ -53,7 +57,9 @@ class _FloatingJoystickState extends State<FloatingJoystick> {
     return LayoutBuilder(
       builder: (context, bounds) {
         final available = bounds.biggest.shortestSide;
-        final diameter = math.min(inputDiameter * 7 / 6, available);
+        final diameter = widget.desktop
+            ? math.min(206.0, available)
+            : math.min(inputDiameter * 7 / 6, available);
         if (diameter <= 0) return const SizedBox.shrink();
         final travel = math.min(inputDiameter, available) * .32;
         final deflection = Offset(widget.value.dx, -widget.value.dy);
@@ -80,10 +86,7 @@ class _FloatingJoystickState extends State<FloatingJoystick> {
               },
               onPointerMove: (event) {
                 if (_pointer != event.pointer) return;
-                if (!inside(event.localPosition)) {
-                  _finish(event, true);
-                  return;
-                }
+                // 滑出后仍相对原点计算方向，输入幅度最多为满杆。
                 final drag = event.localPosition - _origin;
                 final d = Offset(drag.dx, widget.horizontalOnly ? 0 : -drag.dy);
                 widget.onChanged(
@@ -98,6 +101,9 @@ class _FloatingJoystickState extends State<FloatingJoystick> {
                 dimension: diameter,
                 child: Stack(
                   alignment: Alignment.center,
+                  clipBehavior: widget.shortcuts.isEmpty
+                      ? Clip.hardEdge
+                      : Clip.none,
                   children: [
                     Positioned.fill(
                       child: DecoratedBox(
@@ -111,21 +117,80 @@ class _FloatingJoystickState extends State<FloatingJoystick> {
                             ),
                           ],
                         ),
-                        child: ControlGlass(
-                          circular: true,
-                          child: CustomPaint(
-                            painter: _DirectionScale(
-                              deflection,
-                              widget.horizontalOnly,
-                            ),
-                          ),
-                        ),
+                        child: widget.desktop
+                            ? DecoratedBox(
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: const Color(0x462b2b2d),
+                                  border: Border.all(
+                                    color: Colors.white60,
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: CustomPaint(
+                                  painter: _DirectionScale(
+                                    deflection,
+                                    widget.horizontalOnly,
+                                  ),
+                                ),
+                              )
+                            : ControlGlass(
+                                circular: true,
+                                child: CustomPaint(
+                                  painter: _DirectionScale(
+                                    deflection,
+                                    widget.horizontalOnly,
+                                  ),
+                                ),
+                              ),
                       ),
                     ),
                     Transform.translate(
                       offset: deflection * (diameter * .265),
-                      child: _Thumb(diameter: diameter * .40, pressed: pressed),
+                      child: widget.desktop
+                          ? Container(
+                              width: diameter * .405,
+                              height: diameter * .405,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: pressed
+                                      ? const [
+                                          Color(0xffc3fff3),
+                                          Color(0xf500b890),
+                                        ]
+                                      : const [
+                                          Color(0xebffffff),
+                                          Color(0xb2bdbdbf),
+                                        ],
+                                ),
+                                border: Border.all(color: Colors.white54),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Colors.black12,
+                                    blurRadius: 8,
+                                    offset: Offset(0, 3),
+                                  ),
+                                ],
+                              ),
+                            )
+                          : _Thumb(diameter: diameter * .40, pressed: pressed),
                     ),
+                    // Keep the legends outside the dial and its drag surface.
+                    for (final (position, hint) in widget.shortcuts)
+                      Align(
+                        alignment: position,
+                        child: IgnorePointer(
+                          child: Transform.translate(
+                            offset:
+                                Offset(position.x, position.y) *
+                                (widget.desktop ? 33 : 25),
+                            child: hint,
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),

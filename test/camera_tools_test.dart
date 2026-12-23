@@ -11,6 +11,15 @@ class _ChannelRobot extends RobotSdk {
   bool get demo => false;
 }
 
+class _Console extends _ChannelRobot {
+  _Console(this.phone);
+  final bool phone;
+  @override
+  bool get isDesktop => true;
+  @override
+  bool get isPhoneConsole => phone;
+}
+
 class _DelayedStop extends RobotSdk {
   final stopped = Completer<void>();
   @override
@@ -150,6 +159,52 @@ void main() {
     expect((await status())['pip'], false);
     expect(calls, isEmpty);
   });
+
+  for (final phone in [true, false]) {
+    testWidgets('four camera editor phone=$phone', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = phone
+          ? const Size(800, 360)
+          : const Size(1280, 800);
+      addTearDown(tester.view.reset);
+      final selected = <String>[];
+      final r = _Console(phone);
+      await r.login('demo', 'demo');
+      inventory['sides'] = {'left': true, 'right': true};
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CameraPanel(
+              robot: r,
+              cameras: const {
+                'current': 'front',
+                'choices': ['front', 'rear', 'left', 'right'],
+                'canPip': true,
+                'canGrid': true,
+              },
+              onSelect: selected.add,
+              onError: (e) => fail(e.message),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final label in ['前摄', '后摄', '左摄', '右摄']) {
+        expect(find.text(label, skipOffstage: false), findsOneWidget);
+      }
+      for (final mode in ['left', 'right', 'gridOn']) {
+        await tester.tap(find.byKey(ValueKey('camera-$mode')));
+      }
+      expect(selected, ['left', 'right', 'gridOn']);
+      expect(find.byType(Switch), findsNWidgets(2));
+      await tester.tap(find.byKey(const Key('stream-right')));
+      await tester.pumpAndSettle();
+      expect(calls.map((c) => c.method), ['cameraInfo', 'stop', 'cameraSides']);
+      expect(calls.last.arguments['left'], true);
+      expect(calls.last.arguments['right'], false);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('打开只读取，收起窗口后不再显示演示副画面', (tester) async {
     robot = RobotSdk();

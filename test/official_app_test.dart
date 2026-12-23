@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('默认界面从登录、设备、监看到接管，结束后回到监看', (t) async {
+  testWidgets('默认界面从登录、监看到接管，结束后回到监看', (t) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(800, 400);
     addTearDown(t.view.reset);
@@ -15,8 +15,7 @@ void main() {
     await t.tap(find.byKey(const Key('login-submit')));
     await t.pumpAndSettle();
     expect(find.byType(FunctionsView), findsOneWidget);
-    await t.tap(find.text('监看'));
-    await t.pumpAndSettle();
+    expect(find.text('机器人列表'), findsNothing);
     expect(find.byType(MonitorWall), findsOneWidget);
     await t.tap(find.byKey(const Key('monitor-DEMO-D1-01')));
     await t.pumpAndSettle();

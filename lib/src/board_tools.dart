@@ -1,5 +1,43 @@
 part of 'robot.dart';
 
+// The board currently accepts printable ASCII SSIDs of at most 32 bytes.
+bool supportsWifiName(String name) => RegExp(r'^[ -~]{1,32}$').hasMatch(name);
+
+typedef WifiNetworks = ({
+  List<String> names,
+  String? current,
+  Set<String> passwordless,
+  bool cached,
+});
+
+abstract interface class WifiScanner {
+  Future<WifiNetworks> scan();
+  void cancelScan();
+}
+
+/// Observations from one BLE operation. The host releases the link afterwards.
+enum WifiSetupStage {
+  connectingBluetooth,
+  communicationFailed,
+  readingWifi,
+  configuringWifi,
+  wifiBusy,
+  wifiConnected,
+  wifiDisconnected,
+}
+
+/// The host keeps network credentials separate from control and cloud requests.
+abstract interface class WifiSetup {
+  Future<String> run(
+    String sn, {
+    String? ssid,
+    String? password,
+    required void Function(String) report,
+    ValueChanged<WifiSetupStage>? onStage,
+  });
+  void cancel();
+}
+
 /// 仅返回已确认的灯态，调用失败时由界面显示「未知」。
 class RobotLights {
   const RobotLights({this.near = false, this.far = false, this.warn = false});
@@ -15,11 +53,20 @@ class RobotLights {
 class RobotNetwork {
   const RobotNetwork(
     this.network, {
+    this.cellularGeneration,
+    this.activeIpv4,
     required this.wifi,
     required this.cellular,
     required this.ready,
   });
   final String network;
+  final String? cellularGeneration;
+  final String? activeIpv4;
+  String get displayNetwork => switch (network) {
+    'cellular' when cellularGeneration == '5G' => '5g',
+    'cellular' when cellularGeneration == '4G' => '4g',
+    _ => network,
+  };
   final bool wifi, cellular, ready;
   String get label => switch (network) {
     'wifi' => 'Wi-Fi',
@@ -28,6 +75,8 @@ class RobotNetwork {
   };
   factory RobotNetwork._from(Map m) => RobotNetwork(
     m['network'] as String? ?? 'unknown',
+    cellularGeneration: m['cellularGeneration'] as String?,
+    activeIpv4: m['activeIpv4'] as String?,
     wifi: m['wifi'] == true,
     cellular: m['cellular'] == true,
     ready: m['ready'] == true,
@@ -38,6 +87,10 @@ extension BoardTools on RobotSdk {
   static final _sampleLights = Expando<RobotLights>();
   static final _sampleNetwork = Expando<RobotNetwork>();
   Future<void> cancelProvisioning() async {
+    if (wifiSetup case final setup?) {
+      setup.cancel();
+      return;
+    }
     if (demo) return;
     try {
       await _call('wifiCancel');
@@ -96,7 +149,13 @@ extension BoardTools on RobotSdk {
     _checkBoard();
     if (demo)
       return _sampleNetwork[this] ??
-          const RobotNetwork('wifi', wifi: true, cellular: true, ready: true);
+          const RobotNetwork(
+            'wifi',
+            wifi: true,
+            cellular: true,
+            ready: true,
+            activeIpv4: '192.0.2.10',
+          );
     return RobotNetwork._from(await _feature('networkStatus', {}));
   }
 
@@ -109,6 +168,7 @@ extension BoardTools on RobotSdk {
     if (demo)
       return _sampleNetwork[this] = RobotNetwork(
         wifi ? 'wifi' : 'cellular',
+        activeIpv4: wifi ? '192.0.2.10' : '192.0.2.11',
         wifi: wifi,
         cellular: true,
         ready: true,
@@ -118,10 +178,26 @@ extension BoardTools on RobotSdk {
     );
   }
 
-  /// 密码只在 Android SDK 提供的原生窗口中输入。
-  Future<String?> provisionWifi(String sn, {required bool write}) async {
+  Future<String?> provisionWifi(
+    String sn, {
+    required bool write,
+    String? ssid,
+    String? password,
+    void Function(String)? report,
+    ValueChanged<WifiSetupStage>? onStage,
+  }) async {
     if (!_loggedIn) throw const RobotException('请先登录', expired: true);
     if (demo) return write ? '离线演示完成，未写入设备' : '离线演示 · 已连接 Wi-Fi';
+    if (wifiSetup case final setup?) {
+      if (write && ssid == null) throw const RobotException('请输入 Wi-Fi 名称');
+      return setup.run(
+        sn,
+        ssid: write ? ssid : null,
+        password: write ? password : null,
+        report: report ?? (_) {},
+        onStage: onStage,
+      );
+    }
     return await _feature(write ? 'wifiProvision' : 'wifiCheck', {'sn': sn})
         as String?;
   }

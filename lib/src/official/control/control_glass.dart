@@ -6,8 +6,8 @@ import 'package:flutter/material.dart';
 class ControlGlass extends StatelessWidget {
   const ControlGlass({super.key, required this.child, this.circular = false});
 
-  static const ink = Color(0xff172f35);
-  static const edge = Color(0xbbf5fffc);
+  static const ink = Color(0xfff5f5f6);
+  static const edge = Color(0x55ffffff);
   static final _blur = ui.ImageFilter.blur(sigmaX: 19, sigmaY: 19);
   static final _dialBlur = ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10);
   static const _radius = BorderRadius.all(Radius.circular(24));
@@ -39,7 +39,7 @@ class ControlGlass extends StatelessWidget {
               : const LinearGradient(
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
-                  colors: [Color(0xe5f9fbf9), Color(0xc5d5e0dd)],
+                  colors: [Color(0xf0232326), Color(0xdd18181a)],
                 ),
         ),
         child: child,

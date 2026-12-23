@@ -7,7 +7,7 @@
     <uses-feature android:name="android.hardware.bluetooth" android:required="false"/>
 
     <application
-        android:label="擎云遥控 D1" android:usesCleartextTraffic="false" android:allowBackup="false"
+        android:label="具安远控" android:usesCleartextTraffic="false" android:allowBackup="false"
         android:name="${applicationName}"
         android:icon="@drawable/ic_d1">
         <service android:name="io.livekit.android.room.track.screencapture.ScreenCaptureService"

@@ -64,7 +64,7 @@ class _AppSettingsPageState extends State<_AppSettingsPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                '擎云遥控',
+                appDisplayName,
                 style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 6),
@@ -79,8 +79,8 @@ class _AppSettingsPageState extends State<_AppSettingsPage> {
               TextButton(
                 onPressed: () => showLicensePage(
                   context: context,
-                  applicationName: '擎云遥控',
-                  applicationVersion: '1.3.0',
+                  applicationName: appDisplayName,
+                  applicationVersion: '2.2.0 (126)',
                 ),
                 child: const Text('第三方许可'),
               ),
@@ -170,17 +170,19 @@ class _SettingsSection extends StatelessWidget {
   }
 }
 
-enum _Section { details, alias, edit, bind, unbind, ota }
+enum _Section { details, rename, edit, bind, unbind, ota }
 
 class _DeviceSettingsPage extends StatefulWidget {
   const _DeviceSettingsPage({
     required this.owner,
     this.device,
     this.binding = false,
+    this.onControl,
   });
   final _FunctionsViewState owner;
   final RobotDevice? device;
   final bool binding;
+  final ValueChanged<RobotDevice>? onControl;
   @override
   State<_DeviceSettingsPage> createState() => _DeviceSettingsPageState();
 }
@@ -189,7 +191,6 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     with WidgetsBindingObserver {
   final _sn = TextEditingController();
   final _name = TextEditingController();
-  final _alias = TextEditingController();
   final _remark = TextEditingController();
   final _secret = TextEditingController();
   _FunctionsViewState get owner => widget.owner;
@@ -199,21 +200,67 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   bool _submitting = false;
   ActivationCodeAction _codeAction = ActivationCodeAction.reset;
   RobotOtaStatus? _ota;
+  SoftwareRelease? _running, _available;
+  String? _softwareMessage;
+  bool _checking = false;
+  double? _progress;
   String? _error;
   Timer? _poll;
   String? _pendingCancellation;
+  Go2Link? _link;
+  int _linkRequest = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _section = widget.binding ? _Section.bind : _Section.details;
+    unawaited(_readGo2());
     if (widget.binding && robot.demo) {
       var index = 4;
       while (owner._devices.any((d) => d.sn == 'DEMO-D1-$index')) {
         index++;
       }
       _sn.text = 'DEMO-D1-$index';
+    }
+  }
+
+  @override
+  void didUpdateWidget(_DeviceSettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final device = widget.device;
+    final old = oldWidget.device;
+    if (device?.canManageGo2 != old?.canManageGo2 ||
+        device?.boardBoundGo2 != old?.boardBoundGo2 ||
+        (device != null && old != null && !device.sameAttachment(old))) {
+      _link = null;
+      unawaited(_readGo2());
+    }
+  }
+
+  Future<void> _readGo2({bool authorize = false}) async {
+    final id = ++_linkRequest;
+    final device = widget.device;
+    if (device == null || !device.canManageGo2) return;
+    // An existing board binding makes the automatic vault lookup unnecessary.
+    // Explicit configuration still opens the account / chassis selector.
+    if (!authorize && device.boardBoundGo2) return;
+    if (authorize) {
+      if (_busy || _hidden) return;
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
+    }
+    try {
+      final link = authorize
+          ? await robot.go2Authorize(device.sn)
+          : await robot.go2Status(device.sn);
+      if (mounted && id == _linkRequest) setState(() => _link = link);
+    } catch (error) {
+      if (id == _linkRequest) _failure(error);
+    } finally {
+      if (authorize && mounted) setState(() => _busy = false);
     }
   }
 
@@ -233,7 +280,6 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     _poll?.cancel();
     _sn.dispose();
     _name.dispose();
-    _alias.dispose();
     _remark.dispose();
     _secret.clear();
     _secret.dispose();
@@ -244,7 +290,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     if (_busy) return;
     _poll?.cancel();
     _secret.clear();
-    if (section == _Section.alias) _alias.text = widget.device!.alias;
+    if (section == _Section.rename) _name.text = widget.device!.name;
     if (section == _Section.edit) {
       _name.text = widget.device!.name;
       _remark.text = widget.device!.remark;
@@ -255,15 +301,20 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
       _codeAction = ActivationCodeAction.reset;
     });
     if (section == _Section.ota) {
+      _ota = null;
+      unawaited(_checkApp());
       _readOta();
       _poll = Timer.periodic(const Duration(seconds: 4), (_) {
-        if (_ota?.hasActiveTask == true && _error == null) _readOta();
+        if (_ota?.hasActiveTask == true) _readOta();
       });
     }
   }
 
+  bool get _maySubmit => _section == _Section.ota
+      ? widget.device?.canUpgradeBoard == true
+      : _canMaintain;
   bool get _canMaintain =>
-      widget.binding || widget.device?.supportsControl == true;
+      widget.binding || widget.device?.supportsMaintenance == true;
   void _back() {
     if (_busy) return;
     if (_section == _Section.bind || _section == _Section.details) {
@@ -287,7 +338,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   Future<void> _readOta() async {
     final d = widget.device;
     if (d == null ||
-        !_canMaintain ||
+        !_maySubmit ||
         _hidden ||
         _reading ||
         _busy ||
@@ -327,7 +378,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     bool refresh = false,
     bool close = false,
   }) async {
-    if (_busy || _hidden || !_canMaintain || _reading) return;
+    if (_busy || _hidden || !_maySubmit || _reading) return;
     final currentSn = widget.binding
         ? _sn.text.trim().toUpperCase()
         : widget.device!.sn;
@@ -347,11 +398,17 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
       if (!accepted ||
           !mounted ||
           _hidden ||
-          !_canMaintain ||
+          !_maySubmit ||
           (!widget.binding && widget.device?.sn != currentSn))
         return;
       if (!widget.binding &&
-          !owner._devices.any((d) => d.sn == currentSn && d.supportsControl))
+          !owner._devices.any(
+            (d) =>
+                d.sn == currentSn &&
+                (_section == _Section.ota
+                    ? d.canUpgradeBoard
+                    : d.supportsMaintenance),
+          ))
         return;
       setState(() => _submitting = true);
       final operation = run();
@@ -480,7 +537,8 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
         await robot.stopMonitors();
         if (!mounted ||
             _hidden ||
-            !_canMaintain ||
+            !_maySubmit ||
+            widget.device?.capabilities['occupied'] == true ||
             widget.device?.sn != device.sn)
           return null;
         await robot.startOta(device.sn, release.id, confirmed: true);
@@ -503,18 +561,25 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     );
   }
 
-  Future<void> _setAlias(String value) async {
+  Future<void> _rename(String value) async {
     final device = widget.device;
-    if (_busy || _hidden || device == null) return;
+    if (_busy || _hidden || device == null || !device.canRename) return;
+    final name = value.trim();
+    if (name == device.name) {
+      setState(() => _error = '设备名称没有变化');
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await owner._saveAlias(device.sn, value);
+      await robot.renameDevice(device.sn, name);
+      if (!mounted || !owner.mounted || !owner._timer.isActive) return;
+      await owner._reloadAfterWrite();
       if (!mounted || !owner.mounted || !owner._timer.isActive) return;
       setState(() => _section = _Section.details);
-      owner._notify(value.trim().isEmpty ? '已恢复设备原名' : '已保存本机别名');
+      owner._notify(robot.demo ? '演示设备名称已更新' : '已保存设备名称，同一账号的其他端刷新后可见');
     } catch (error) {
       _failure(error);
     } finally {
@@ -522,33 +587,34 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     }
   }
 
-  Widget _editAlias(RobotDevice device) {
+  Widget _editName(RobotDevice device) {
+    final previous = owner._aliases?[device.sn]?.trim();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('设备原名　${device.name}'),
         Text('SN　${device.sn}'),
         const SizedBox(height: 18),
         TextField(
-          key: const Key('device-alias'),
-          controller: _alias,
+          key: const Key('device-rename'),
+          controller: _name,
           enabled: !_busy,
-          maxLength: 40,
-          decoration: const InputDecoration(
-            labelText: '本机别名',
-            hintText: '留空恢复设备原名',
-          ),
-          onSubmitted: _setAlias,
+          maxLength: 100,
+          decoration: const InputDecoration(labelText: '设备名称'),
+          onSubmitted: _rename,
         ),
+        if (previous != null && previous.isNotEmpty && previous != device.name)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: ActionChip(
+              label: Text('使用旧别名「$previous」', overflow: TextOverflow.ellipsis),
+              onPressed: _busy ? null : () => _name.text = previous,
+            ),
+          ),
+        const SizedBox(height: 12),
         FilledButton(
-          onPressed: _busy ? null : () => _setAlias(_alias.text),
-          child: const Text('保存别名'),
+          onPressed: _busy ? null : () => _rename(_name.text),
+          child: const Text('保存名称'),
         ),
-        if (device.alias.isNotEmpty)
-          TextButton(
-            onPressed: _busy ? null : () => _setAlias(''),
-            child: const Text('清除别名'),
-          ),
       ],
     );
   }
@@ -630,7 +696,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
         FilledButton(
           onPressed: _busy ? null : _save,
           style: FilledButton.styleFrom(
-            backgroundColor: unbind ? ControlWorkspace.danger : _accent,
+            backgroundColor: unbind ? const Color(0xffbd3d3e) : consoleTeal,
           ),
           child: Text(
             widget.binding
@@ -646,120 +712,79 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
 
   String _time(DateTime? value) =>
       value == null ? '暂无回报' : value.toLocal().toString().split('.').first;
-  Widget _upgrade(RobotDevice d) {
-    final state = _ota;
-    final enabled =
-        state != null &&
-        robot.otaAdmin &&
-        state.ready &&
-        !state.hasActiveTask &&
-        _error == null &&
-        !_busy &&
-        !_reading;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                robot.otaAdmin ? d.displayName : "${d.displayName} · 只读",
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-            IconButton(
-              onPressed: _busy || _reading ? null : _readOta,
-              tooltip: '刷新升级状态',
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
+  Future<void> _checkApp({bool refresh = false}) async {
+    final updater = robot.appUpdater;
+    if (_checking || updater == null || _busy) return;
+    setState(() {
+      _checking = true;
+      _softwareMessage = null;
+      _available = null;
+    });
+    try {
+      final running = await updater.current();
+      if (!mounted) return;
+      setState(() => _running = running);
+      final release = await updater.check(refresh: refresh);
+      if (mounted) setState(() => _available = release);
+    } catch (e) {
+      if (mounted)
+        setState(
+          () => _softwareMessage = e is RobotException
+              ? e.message
+              : '未能检查软件版本，请检查网络后重试',
+        );
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  Future<void> _installApp(
+    SoftwareUpdater updater,
+    SoftwareRelease release,
+  ) async {
+    bool canOpen() =>
+        mounted &&
+        !_hidden &&
+        _section == _Section.ota &&
+        owner.mounted &&
+        owner._timer.isActive &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        _ota?.hasActiveTask != true &&
+        identical(release, _available);
+    if (!canOpen() || _busy || _reading) return;
+    setState(() {
+      _busy = true;
+      _softwareMessage = null;
+    });
+    try {
+      final accepted = await owner._showDialog(
+        icon: Icons.system_update_alt,
+        title: '更新控制软件？',
+        content: Text(
+          '${updater.platformLabel}  ${release.label}\n\n${updater.instructions}\n安装可能中断监看，保留登录信息和设置。',
         ),
-        Text(d.sn),
-        if (_reading) const LinearProgressIndicator(),
-        if (state != null) ...[
-          const SizedBox(height: 14),
-          _SettingsSection(
-            title: '当前版本',
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  state.currentVersion.isEmpty ? '尚未获取' : state.currentVersion,
-                ),
-                Text('最近上报　${_time(state.lastSeenAt)}'),
-                Text(state.ready ? '升级服务已就绪' : '升级服务未就绪，请检查设备和连接'),
-              ],
-            ),
-          ),
-          if (state.hasActiveTask)
-            const Padding(
-              padding: EdgeInsets.only(top: 14),
-              child: Text('已有升级任务，设备会独立执行。安装期间不能取消；设备失联时请等待回报。'),
-            ),
-          if (!state.hasActiveTask) ...[
-            const SizedBox(height: 20),
-            _SettingsSection(
-              title: '可用版本',
-              child: Column(
-                children: [
-                  if (state.releases.isEmpty) const Text('暂无已批准的新版本'),
-                  for (final release in state.releases)
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(release.version),
-                      subtitle: Text(
-                        '${(release.size / 1048576).toStringAsFixed(1)} MB',
-                      ),
-                      trailing: FilledButton(
-                        onPressed: enabled ? () => _start(d, release) : null,
-                        child: const Text('更新机器人'),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ],
-          const SizedBox(height: 20),
-          _SettingsSection(
-            title: '升级记录',
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (state.tasks.isEmpty) const Text('暂无升级记录'),
-                for (final task in state.tasks) ...[
-                  Text('${task.version} · ${task.label}　${task.progress}%'),
-                  LinearProgressIndicator(value: task.progress / 100),
-                  Text(
-                    '最近更新　${_time(task.updatedAt)}',
-                    style: const TextStyle(color: _muted, fontSize: 12),
-                  ),
-                  if (!task.finished &&
-                      (task.lastReportedAt == null ||
-                          DateTime.now()
-                                  .difference(task.lastReportedAt!)
-                                  .inSeconds >
-                              90))
-                    const Text('等待设备回报，当前结果尚未确认'),
-                  if (task.id == _pendingCancellation && !task.finished)
-                    const Text('取消申请待确认')
-                  else if (task.canCancel && robot.otaAdmin)
-                    TextButton(
-                      onPressed: _busy || _reading || _error != null
-                          ? null
-                          : () => _cancel(d, task),
-                      child: const Text('取消任务'),
-                    ),
-                  const SizedBox(height: 16),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
+        action: '下载并安装',
+      );
+      if (!accepted || !canOpen()) return;
+      setState(() => _progress = 0);
+      final result = await updater.install(release, (value) {
+        if (mounted) setState(() => _progress = value);
+      }, canOpen);
+      if (mounted) setState(() => _softwareMessage = result);
+    } catch (e) {
+      if (mounted)
+        setState(
+          () => _softwareMessage = e is RobotException
+              ? e.message
+              : '未能完成更新，请检查网络和存储空间后重试',
+        );
+    } finally {
+      if (mounted)
+        setState(() {
+          _busy = false;
+          _progress = null;
+        });
+    }
   }
 
   @override
@@ -768,10 +793,10 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     final detail = _section == _Section.details;
     final title = switch (_section) {
       _Section.details => '设备管理',
-      _Section.alias => '本机别名',
+      _Section.rename => '修改设备名称',
       _Section.bind => '绑定设备',
       _Section.edit => '编辑资料',
-      _Section.ota => '机器人升级',
+      _Section.ota => 'OTA 升级',
       _Section.unbind => '解绑设备',
     };
     return PopScope<void>(
@@ -780,39 +805,56 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
         if (!didPop && !_busy) _back();
       },
       child: Theme(
-        data: ThemeData(
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: _accent,
-            brightness: Brightness.light,
-          ),
-          textTheme: Theme.of(
-            context,
-          ).textTheme.apply(bodyColor: _ink, displayColor: _ink),
-          useMaterial3: true,
-          inputDecorationTheme: InputDecorationTheme(
-            filled: true,
-            fillColor: Colors.white,
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-          ),
-        ),
+        data: consoleTheme,
         child: Scaffold(
-          backgroundColor: _paper,
           appBar: AppBar(
-            backgroundColor: const Color(0xffeaf0ec),
-            foregroundColor: _ink,
+            toolbarHeight: 52,
             leading: IconButton(
               icon: const Icon(Icons.arrow_back_rounded),
               tooltip: detail || widget.binding ? '关闭' : '返回设备资料',
               onPressed: _busy ? null : _back,
             ),
-            title: Text(title),
+            title: FittedBox(fit: BoxFit.scaleDown, child: Text(title)),
+            actions: [
+              if (detail &&
+                  current != null &&
+                  (current.supportsControl ||
+                      robot.isDesktop && current.upperOnly))
+                _toolbarAction(
+                  current.upperOnly ? '测试上装' : '申请控制',
+                  Icons.arrow_forward_rounded,
+                  _busy ||
+                          !current.canOpenConsole ||
+                          current.capabilities['occupied'] == true ||
+                          widget.onControl == null
+                      ? null
+                      : () => widget.onControl!(current),
+                  trailing: true,
+                ),
+              if (_section == _Section.ota)
+                _toolbarAction(
+                  '检查更新',
+                  Icons.refresh_rounded,
+                  _busy || _checking || _reading
+                      ? null
+                      : () {
+                          unawaited(_checkApp(refresh: true));
+                          unawaited(_readOta());
+                        },
+                ),
+            ],
           ),
           body: SafeArea(
+            top: false,
             child: current == null && !widget.binding
                 ? const Center(child: Text('设备当前不可用'))
                 : detail
-                ? _body(context, current!)
-                : !_canMaintain && _section != _Section.alias
+                ? _dashboard(context, current!)
+                : _section == _Section.ota
+                ? _otaDashboard(context, current!)
+                : (_section == _Section.rename
+                      ? current?.canRename != true
+                      : !_canMaintain)
                 ? const Center(child: Text('此设备没有维护权限'))
                 : SingleChildScrollView(
                     key: ValueKey(_section),
@@ -820,269 +862,29 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
                     child: Center(
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 610),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            if (_section == _Section.alias)
-                              const Text(
-                                '仅对本机当前账号生效，不会修改设备原名和备注。',
-                                style: TextStyle(color: _muted),
-                              )
-                            else
-                              _permission(),
-                            const SizedBox(height: 16),
-                            if (_error != null)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 12),
-                                child: Text(
-                                  _error!,
-                                  style: const TextStyle(
-                                    color: ControlWorkspace.danger,
-                                  ),
-                                ),
-                              ),
-                            if (_section == _Section.ota)
-                              _upgrade(current!)
-                            else if (_section == _Section.alias)
-                              _editAlias(current!)
-                            else
-                              _edit(),
-                          ],
+                        child: ConsolePanel(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (_section == _Section.rename)
+                                const Text(
+                                  '保存后会同步到同一账号下的其他设备，备注保持不变。',
+                                  style: TextStyle(color: _muted),
+                                )
+                              else
+                                _permission(),
+                              const SizedBox(height: 20),
+                              if (_error != null) _notice(_error!),
+                              if (_section == _Section.rename)
+                                _editName(current!)
+                              else
+                                _edit(),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _body(BuildContext context, RobotDevice device) {
-    final width = MediaQuery.sizeOf(context).width;
-    final shortLandscape =
-        width >= 560 && MediaQuery.sizeOf(context).height < 460;
-    final wide = width >= 720 || shortLandscape;
-    final form = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          '设备资料',
-          style: TextStyle(
-            fontSize: 29,
-            color: _ink,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 18),
-        InputDecorator(
-          decoration: const InputDecoration(labelText: '设备名称'),
-          child: Text(device.name.trim().isEmpty ? '未命名' : device.name),
-        ),
-        const SizedBox(height: 14),
-        InputDecorator(
-          decoration: const InputDecoration(labelText: '备注'),
-          child: Text(
-            device.remark.trim().isEmpty ? '暂无' : device.remark.trim(),
-          ),
-        ),
-        const SizedBox(height: 10),
-        TextButton.icon(
-          key: const Key('edit-alias'),
-          onPressed: _busy ? null : () => _switch(_Section.alias),
-          icon: const Icon(Icons.label_outline),
-          label: Text(device.alias.isEmpty ? '设置本机别名' : '修改本机别名'),
-        ),
-      ],
-    );
-    final settings = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const Text(
-          '设备状态',
-          style: TextStyle(
-            fontSize: 22,
-            color: _ink,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 12),
-        for (final entry in {
-          '设备型号': device.model,
-          '授权范围': device.supportsControl ? '可申请控制' : '仅查看和监看',
-          if (device.capabilities['cameras'] case final int count)
-            '摄像头': '$count 路',
-          if (device.capabilities['firmware'] case final String version)
-            '固件版本': version,
-          if (device.capabilities['temperature'] case final num value)
-            '机身温度': '${value.toStringAsFixed(1)} ℃',
-          if (device.capabilities['boardTemperature'] case final num value)
-            '板卡温度': '${value.toStringAsFixed(1)} ℃',
-          if (device.capabilities['cpuTemperature'] case final num value)
-            '处理器温度': '${value.toStringAsFixed(1)} ℃',
-          if (device.capabilities['ble'] case final bool available)
-            '蓝牙配网能力': available ? '支持' : '不支持',
-          '机身连接': _online(device) && device.dog ? '已连接' : '未连接',
-          '电量': device.power == null ? '暂无' : '${device.power!.round()}%',
-        }.entries)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(entry.key, style: const TextStyle(color: _muted)),
-                ),
-                Flexible(child: Text(entry.value, textAlign: TextAlign.right)),
-              ],
-            ),
-          ),
-      ],
-    );
-    final visual = ClipRRect(
-      borderRadius: BorderRadius.circular(14),
-      child: const PatrolDogRender(),
-    );
-    final identity = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _Presence(device: device),
-        const SizedBox(height: 8),
-        Text(
-          _deviceName(device),
-          style: const TextStyle(
-            fontSize: 30,
-            fontWeight: FontWeight.w700,
-            color: _ink,
-          ),
-        ),
-        const SizedBox(height: 5),
-        SelectableText(device.sn, style: const TextStyle(color: _muted)),
-      ],
-    );
-    final hero = Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xffe8efeb),
-        borderRadius: BorderRadius.circular(18),
-      ),
-      child: wide
-          ? Row(
-              children: [
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: identity,
-                  ),
-                ),
-                Expanded(
-                  child: SizedBox(
-                    height: shortLandscape ? 108 : 200,
-                    child: visual,
-                  ),
-                ),
-              ],
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SizedBox(
-                  height: (width * .48).clamp(110.0, 230.0).toDouble(),
-                  child: visual,
-                ),
-                const SizedBox(height: 12),
-                identity,
-              ],
-            ),
-    );
-
-    return SingleChildScrollView(
-      padding: EdgeInsets.symmetric(horizontal: wide ? 40 : 20, vertical: 24),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1000),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              hero,
-              const SizedBox(height: 24),
-              if (wide)
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(flex: 3, child: form),
-                    const SizedBox(width: 36),
-                    Expanded(flex: 2, child: settings),
-                  ],
-                )
-              else ...[
-                form,
-                const Divider(height: 36),
-                settings,
-              ],
-              const Divider(height: 36),
-              if (device.supportsControl) ...[
-                const Text(
-                  '设备维护',
-                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 8),
-                _permission(),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: _busy || !robot.deviceAdmin
-                          ? null
-                          : () => _switch(_Section.edit),
-                      icon: const Icon(Icons.edit_outlined),
-                      label: const Text('编辑资料'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : () => _switch(_Section.ota),
-                      icon: const Icon(Icons.system_update_alt),
-                      label: const Text('机器人升级'),
-                    ),
-                    if (device.capabilities['ble'] == true)
-                      OutlinedButton.icon(
-                        onPressed:
-                            robot.networkAdmin && !_busy && device.enabled
-                            ? () => owner._provision(context, device)
-                            : null,
-                        icon: const Icon(Icons.bluetooth),
-                        label: const Text('蓝牙配网'),
-                      ),
-                    OutlinedButton.icon(
-                      onPressed: !_busy && device.enabled
-                          ? () => _upload(device)
-                          : null,
-                      icon: const Icon(Icons.upload_file),
-                      label: const Text('上传音频'),
-                    ),
-                    TextButton.icon(
-                      onPressed: _busy || !robot.deviceAdmin
-                          ? null
-                          : () => _switch(_Section.unbind),
-                      icon: const Icon(Icons.link_off),
-                      style: TextButton.styleFrom(
-                        foregroundColor: ControlWorkspace.danger,
-                      ),
-                      label: const Text('解绑设备'),
-                    ),
-                  ],
-                ),
-                if (_submitting) const LinearProgressIndicator(),
-                if (_error != null)
-                  Text(
-                    _error!,
-                    style: const TextStyle(color: ControlWorkspace.danger),
-                  ),
-              ] else
-                const Text('此型号仅支持查看资料和只读监看。'),
-              const SizedBox(height: 24),
-            ],
           ),
         ),
       ),

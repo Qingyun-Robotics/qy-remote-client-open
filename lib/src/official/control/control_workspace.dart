@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../desktop_style.dart';
 
 class ControlWorkspace extends StatelessWidget {
   const ControlWorkspace({
@@ -9,15 +10,15 @@ class ControlWorkspace extends StatelessWidget {
     this.preview,
   });
 
-  static const background = Color(0xfff6f8f6);
-  static const surface = Color(0xfffcfdfb);
-  static const surfaceActive = Color(0xffdeebe5);
-  static const surfaceMuted = Color(0xffe6eeeb);
-  static const text = Color(0xff152d33);
-  static const textMuted = Color(0xff516767);
-  static const border = Color(0xffc5d3ce);
-  static const accent = Color(0xff245c59);
-  static const danger = Color(0xff963a3e);
+  static const background = consoleBlack;
+  static const surface = consoleSurface;
+  static const surfaceActive = Color(0xff104e47);
+  static const surfaceMuted = Color(0xff2d2d30);
+  static const text = consoleText;
+  static const textMuted = consoleMuted;
+  static const border = consoleBorder;
+  static const accent = consoleAccent;
+  static const danger = Color(0xffff908a);
   static const radius = 12.0;
 
   final String title;
@@ -35,25 +36,11 @@ class ControlWorkspace extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = ColorScheme.fromSeed(
-      seedColor: accent,
-      primary: accent,
-      surface: surface,
-      onSurface: text,
-    );
     return Theme(
-      data: ThemeData(
-        colorScheme: colors,
-        useMaterial3: true,
-        dividerColor: border,
-        scaffoldBackgroundColor: background,
-        textTheme: Theme.of(
-          context,
-        ).textTheme.apply(bodyColor: text, displayColor: text),
-      ),
+      data: consoleTheme,
       child: Scaffold(
         appBar: AppBar(
-          backgroundColor: const Color(0xffedf2ee),
+          backgroundColor: consoleHeader,
           foregroundColor: text,
           surfaceTintColor: Colors.transparent,
           shape: const Border(bottom: BorderSide(color: border)),

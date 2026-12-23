@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../../robot.dart';
+import '../desktop_style.dart';
 import 'control_workspace.dart';
+import 'key_hint.dart';
 
 /// 嵌入遥控页。切镜头通过页面的停车流程，写配置前再次请求停止。
 class CameraPanel extends StatefulWidget {
@@ -12,13 +14,14 @@ class CameraPanel extends StatefulWidget {
     required this.onSelect,
     required this.onError,
     this.enabled = true,
+    this.localRoute = false,
     this.onBusy,
   });
   final RobotSdk robot;
   final Map? cameras;
   final ValueChanged<String> onSelect;
   final ValueChanged<RobotException> onError;
-  final bool enabled;
+  final bool enabled, localRoute;
   final ValueChanged<bool>? onBusy;
 
   @override
@@ -31,6 +34,7 @@ class _CameraPanelState extends State<CameraPanel> {
   String? _error, _message;
   List<String> _directions = [];
   int? _editing;
+  final _targets = <int, CameraQuality>{};
 
   bool get _canEdit => widget.enabled && !_reading && !_saving;
   Map get _live => widget.cameras ?? const {};
@@ -50,7 +54,7 @@ class _CameraPanelState extends State<CameraPanel> {
   @override
   void initState() {
     super.initState();
-    _request(widget.robot.cameraInfo);
+    if (!widget.localRoute) _request(widget.robot.cameraInfo);
   }
 
   @override
@@ -60,7 +64,7 @@ class _CameraPanelState extends State<CameraPanel> {
         widget.enabled &&
         _settings == null &&
         _error == null) {
-      _request(widget.robot.cameraInfo);
+      if (!widget.localRoute) _request(widget.robot.cameraInfo);
     }
   }
 
@@ -85,6 +89,7 @@ class _CameraPanelState extends State<CameraPanel> {
       final next = await load();
       if (!mounted) return;
       _settings = next;
+      _targets.clear();
       _directions = [
         for (final lens in next?.cameras ?? const <CameraLens>[])
           lens.direction,
@@ -159,6 +164,81 @@ class _CameraPanelState extends State<CameraPanel> {
     );
   }
 
+  Widget _sideSwitch(CameraSettings s, CameraLens lens) {
+    final d = lens.direction;
+    final active = s.streaming(d);
+    final primary = lens.mode == (_live['primarySlot'] ?? _current);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          widget.robot.isDesktop ? '${CameraSettings.directions[d]}摄推流' : '推流',
+        ),
+        Switch.adaptive(
+          key: ValueKey('stream-$d'),
+          value: active,
+          onChanged:
+              !_canEdit ||
+                  (primary && active) ||
+                  _dirty(s) ||
+                  _targets.isNotEmpty
+              ? null
+              : (v) => _request(
+                  () => widget.robot.cameraSides(
+                    s,
+                    left: d == 'left' ? v : s.sides!.left,
+                    right: d == 'right' ? v : s.sides!.right,
+                  ),
+                  success: '侧摄推流设置已确认',
+                ),
+        ).withEnterHint(widget.robot.isDesktop),
+      ],
+    );
+  }
+
+  Widget _desktopViews(CameraSettings? s, bool pending) {
+    final choices = _live['choices'] as List? ?? const [];
+    final grid = _live['grid'] == true;
+    final primary = _live['primarySlot'] ?? _current;
+    Widget select(String mode, String title, bool selected, bool available) =>
+        ChoiceChip(
+          key: ValueKey('camera-$mode'),
+          label: Text(title),
+          selected: selected,
+          selectedColor: ControlWorkspace.surfaceActive,
+          onSelected: _canEdit && !pending && available
+              ? (_) => widget.onSelect(mode)
+              : null,
+        );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 2,
+          children: [
+            for (final d in CameraSettings.directions.keys)
+              select(d, _title(d), !grid && primary == d, choices.contains(d)),
+            if (_live['canGrid'] == true) select('gridOn', '四宫格', grid, true),
+          ],
+        ),
+        if (s != null && s.sides != null) ...[
+          Wrap(
+            spacing: 18,
+            children: [
+              for (final lens in s.cameras)
+                if (lens.direction == 'left' || lens.direction == 'right')
+                  _sideSwitch(s, lens),
+            ],
+          ),
+          if (primary == 'left' || primary == 'right')
+            _note('如需关闭当前主画面，请先切换到其他镜头。'),
+        ],
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+
   Widget _lens(CameraSettings s, CameraLens lens) {
     final actual = lens.negotiated;
     final active = s.streaming(lens.direction);
@@ -170,7 +250,9 @@ class _CameraPanelState extends State<CameraPanel> {
       margin: const EdgeInsets.only(top: 7),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: ControlWorkspace.surface,
+        color: widget.robot.isDesktop
+            ? Colors.white10
+            : ControlWorkspace.surface,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: ControlWorkspace.border),
       ),
@@ -198,37 +280,17 @@ class _CameraPanelState extends State<CameraPanel> {
                         if (v != null) _assign(lens.number, v);
                       }
                     : null,
-              ),
+              ).withEnterHint(widget.robot.isDesktop),
               if (lens.mode == _current)
-                const Text(
+                Text(
                   '主画面',
-                  style: TextStyle(color: ControlWorkspace.accent),
+                  style: TextStyle(
+                    color: widget.robot.isDesktop
+                        ? consoleAccent
+                        : ControlWorkspace.accent,
+                  ),
                 ),
-              if (isSide)
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Text('推流'),
-                    Switch.adaptive(
-                      key: ValueKey('stream-${lens.direction}'),
-                      value: active,
-                      onChanged: !_canEdit || lens.mode == _current || _dirty(s)
-                          ? null
-                          : (v) => _request(
-                              () => widget.robot.cameraSides(
-                                s,
-                                left: lens.direction == 'left'
-                                    ? v
-                                    : s.sides!.left,
-                                right: lens.direction == 'right'
-                                    ? v
-                                    : s.sides!.right,
-                              ),
-                              success: '侧摄推流设置已确认',
-                            ),
-                    ),
-                  ],
-                ),
+              if (isSide) _sideSwitch(s, lens),
             ],
           ),
           if (isSide && lens.mode == _current) _note('如需关闭此路，请先切换主画面。'),
@@ -256,7 +318,7 @@ class _CameraPanelState extends State<CameraPanel> {
                               : lens.number,
                         ),
                   child: Text(_editing == lens.number ? '收起画质' : '设置画质'),
-                ),
+                ).withEnterHint(widget.robot.isDesktop),
                 if (s.focus && active && (lens.target?.kbps ?? 0) > 1600)
                   TextButton(
                     onPressed: !_canEdit || _dirty(s)
@@ -266,12 +328,14 @@ class _CameraPanelState extends State<CameraPanel> {
                             success: '本次控制优先分配码率给摄像头 ${lens.number}',
                           ),
                     child: const Text('码率优先'),
-                  ),
+                  ).withEnterHint(widget.robot.isDesktop),
               ],
             ),
             if (_editing == lens.number)
               _QualityEditor(
                 key: ValueKey('quality-${lens.number}'),
+                desktop: widget.robot.isDesktop,
+                offerPreview: widget.robot.isDesktop,
                 initial: lens.target,
                 enabled: _canEdit && !_dirty(s),
                 onSave: (target) => _request(
@@ -291,12 +355,299 @@ class _CameraPanelState extends State<CameraPanel> {
     padding: const EdgeInsets.symmetric(vertical: 3),
     child: Text(
       text,
-      style: const TextStyle(fontSize: 12, color: ControlWorkspace.textMuted),
+      style: TextStyle(
+        fontSize: 12,
+        color: widget.robot.isDesktop
+            ? Colors.white70
+            : ControlWorkspace.textMuted,
+      ),
     ),
   );
 
+  // Each write consumes the previous acknowledged snapshot. Never reuse a
+  // stale camera number after a partial write or silently retry on reconnect.
+  Future<CameraSettings> _commitTable(CameraSettings original) async {
+    var next = original;
+    final layout = List<String>.of(_directions);
+    final edited = Map.of(_targets);
+    try {
+      if (_dirty(original)) {
+        next = await widget.robot.cameraLayout(next, layout);
+      }
+      for (final change in edited.entries) {
+        if (!mounted ||
+            !widget.enabled ||
+            widget.localRoute ||
+            next.cameras.length != layout.length ||
+            next.cameras.indexed.any((e) => e.$2.direction != layout[e.$1])) {
+          throw const RobotException('镜头已变化，请重新读取');
+        }
+        next = await widget.robot.cameraQuality(next, change.key, change.value);
+      }
+      return next;
+    } catch (_) {
+      if (mounted) {
+        _settings = null;
+        _targets.clear();
+      }
+      rethrow;
+    }
+  }
+
+  bool get _short => MediaQuery.sizeOf(context).height < 720;
+
+  Widget _pick(
+    String key,
+    int? value,
+    List<int> choices,
+    String suffix,
+    ValueChanged<int> choose, {
+    String prefix = '',
+  }) {
+    return Container(
+      height: _short ? 32 : 38,
+      padding: const EdgeInsets.only(left: 12, right: 6),
+      decoration: BoxDecoration(
+        color: Colors.white10,
+        border: Border.all(color: Colors.white24),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: MenuAnchor(
+        menuChildren: [
+          for (final choice in choices)
+            MenuItemButton(
+              onPressed: _canEdit ? () => choose(choice) : null,
+              child: Text('$prefix$choice$suffix'),
+            ),
+        ],
+        builder: (context, controller, child) => InkWell(
+          key: ValueKey(key),
+          onTap: !_canEdit
+              ? null
+              : () {
+                  if (controller.isOpen) {
+                    controller.close();
+                  } else {
+                    controller.open();
+                  }
+                },
+          child: Row(
+            children: [
+              Expanded(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    value == null ? '自动' : '$prefix$value$suffix',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: widget.robot.isPhoneConsole ? 13 : 16,
+                    ),
+                  ),
+                ),
+              ),
+              const Icon(Icons.keyboard_arrow_down, size: 21),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pairTable(CameraSettings settings, List<CameraLens> pair) {
+    final directions = [for (final lens in pair) _directions[lens.number - 1]];
+    Widget row(String name, Widget Function(CameraLens lens) field) =>
+        Container(
+          padding: EdgeInsets.symmetric(vertical: _short ? 3 : 5),
+          decoration: const BoxDecoration(
+            border: Border(bottom: BorderSide(color: Colors.white12)),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: widget.robot.isPhoneConsole ? 78 : 100,
+                child: Text(
+                  name,
+                  style: TextStyle(
+                    fontSize: widget.robot.isPhoneConsole ? 13 : 17,
+                  ),
+                ),
+              ),
+              for (final lens in pair)
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(left: 16),
+                    child: field(lens),
+                  ),
+                ),
+            ],
+          ),
+        );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        row(
+          '参数',
+          (lens) => Center(
+            child: Text(
+              '${CameraSettings.directions[_directions[lens.number - 1]]}摄',
+              style: TextStyle(
+                fontSize: widget.robot.isPhoneConsole ? 14 : 17,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+        row(
+          '镜头分配',
+          (lens) => _pick(
+            'lens-slot-${lens.number}',
+            lens.number,
+            [for (final l in settings.cameras) l.number],
+            '',
+            (number) => _assign(number, directions[pair.indexOf(lens)]),
+            prefix: '摄像头 ',
+          ),
+        ),
+        if (settings.quality)
+          for (final (i, label, values, unit) in [
+            (0, '分辨率', CameraQuality.resolutions, 'p'),
+            (1, '帧率', CameraQuality.frameRates, ' fps'),
+            (2, '码率', CameraQuality.bitrates, ' kbps'),
+          ])
+            row(label, (lens) {
+              final q = _targets[lens.number] ?? lens.target;
+              final options = [q?.resolution, q?.fps, q?.kbps];
+              return _pick(
+                'camera-${lens.number}-$i',
+                options[i],
+                values,
+                unit,
+                (value) => setState(() {
+                  options[i] = value;
+                  _message = null;
+                  _targets[lens.number] = CameraQuality(
+                    options[0] ?? 720,
+                    options[1] ?? 30,
+                    options[2] ?? 1200,
+                  );
+                }),
+              );
+            }),
+      ],
+    );
+  }
+
+  Widget _desktopEditor() {
+    final s = _settings;
+    final lan = widget.localRoute;
+    final legacy =
+        !lan &&
+        !widget.robot.demo &&
+        _current == 'single' &&
+        !_reading &&
+        (s == null || !s.quality);
+    final lenses = <CameraLens>[
+      if (s != null)
+        for (final side in CameraSettings.directions.keys)
+          for (final lens in s.cameras)
+            if (_directions[lens.number - 1] == side) lens,
+    ];
+    final pending = s != null && (_dirty(s) || _targets.isNotEmpty);
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_reading || _saving) const LinearProgressIndicator(minHeight: 2),
+          if (_error != null)
+            Text(_error!, style: const TextStyle(color: Color(0xffffaaa1))),
+          if (_message != null) _note(_message!),
+          if (_live['canGrid'] == true ||
+              (s?.sides != null && _live['canGrid'] != false))
+            _desktopViews(s, pending),
+          if (lan) _note('局域网暂不支持修改摄像头参数。'),
+          if (!lan && !legacy && lenses.isNotEmpty && s != null) ...[
+            for (var i = 0; i < lenses.length; i += 2)
+              _pairTable(s, lenses.skip(i).take(2).toList()),
+            if (pending) _note('将停车并更新上装，可能短暂中断所有终端的画面。'),
+            SizedBox(height: _short ? 8 : 16),
+            Center(
+              child: SizedBox(
+                width: 282,
+                height: _short ? 40 : 47,
+                child: FilledButton(
+                  key: const Key('apply-camera'),
+                  style: widget.robot.isPhoneConsole
+                      ? phoneApplyStyle
+                      : consoleApplyStyle,
+                  onPressed: _canEdit && pending
+                      ? () =>
+                            _request(() => _commitTable(s), success: '上装已确认设置')
+                      : null,
+                  child: const Text('应用设置'),
+                ),
+              ),
+            ),
+          ],
+          if (!lan)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (pending)
+                  TextButton(
+                    onPressed: _canEdit
+                        ? () => setState(() {
+                            _directions = [
+                              for (final lens in s.cameras) lens.direction,
+                            ];
+                            _targets.clear();
+                          })
+                        : null,
+                    child: const Text('撤销'),
+                  ),
+                IconButton(
+                  tooltip: '重新读取镜头设置',
+                  icon: const Icon(Icons.refresh_rounded, size: 20),
+                  onPressed: _canEdit
+                      ? () => _request(widget.robot.cameraInfo)
+                      : null,
+                ),
+              ],
+            ),
+          if (legacy)
+            _QualityEditor(
+              desktop: true,
+              legacy: true,
+              enabled: _canEdit,
+              onSave: (target) => _request(() async {
+                await widget.robot.cameraProfile(target!);
+                return s;
+              }, success: '上装已确认单路画质'),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.robot.isDesktop) return _desktopEditor();
+    if (widget.localRoute)
+      return Material(
+        color: ControlWorkspace.background,
+        borderRadius: BorderRadius.circular(14),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _streamButtons(),
+              _note('局域网模式可切换当前镜头和布局。上装镜头配置请在云端模式调整。'),
+            ],
+          ),
+        ),
+      );
     final s = _settings;
     final legacy =
         !widget.robot.demo &&
@@ -309,15 +660,7 @@ class _CameraPanelState extends State<CameraPanel> {
       borderRadius: BorderRadius.circular(14),
       clipBehavior: Clip.antiAlias,
       child: Theme(
-        data: ThemeData(
-          useMaterial3: true,
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: ControlWorkspace.accent,
-            primary: ControlWorkspace.accent,
-            surface: ControlWorkspace.surface,
-            onSurface: ControlWorkspace.text,
-          ),
-        ),
+        data: consoleTheme.copyWith(platform: Theme.of(context).platform),
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           child: Column(
@@ -343,7 +686,7 @@ class _CameraPanelState extends State<CameraPanel> {
                     onPressed: _canEdit
                         ? () => _request(widget.robot.cameraInfo)
                         : null,
-                  ),
+                  ).withEnterHint(widget.robot.isDesktop),
                 ],
               ),
               if (_reading || _saving)
@@ -370,7 +713,7 @@ class _CameraPanelState extends State<CameraPanel> {
                               )
                             : null,
                         child: const Text('保存方向'),
-                      ),
+                      ).withEnterHint(widget.robot.isDesktop),
                       TextButton(
                         onPressed: _canEdit
                             ? () => setState(
@@ -380,7 +723,7 @@ class _CameraPanelState extends State<CameraPanel> {
                               )
                             : null,
                         child: const Text('撤销调整'),
-                      ),
+                      ).withEnterHint(widget.robot.isDesktop),
                     ],
                   ),
                 if (s.focus &&
@@ -393,11 +736,12 @@ class _CameraPanelState extends State<CameraPanel> {
                           )
                         : null,
                     child: const Text('取消码率优先'),
-                  ),
+                  ).withEnterHint(widget.robot.isDesktop),
               ],
               if (legacy) ...[
                 _note('兼容旧单路摄像头。应用后可能断流，请保持设备静止。该模式无法回读协商值。'),
                 _QualityEditor(
+                  desktop: widget.robot.isDesktop,
                   legacy: true,
                   enabled: _canEdit && !dirty,
                   onSave: (target) => _request(() async {
@@ -418,12 +762,14 @@ class _QualityEditor extends StatefulWidget {
   const _QualityEditor({
     super.key,
     this.initial,
+    required this.desktop,
     this.legacy = false,
+    this.offerPreview = false,
     required this.enabled,
     required this.onSave,
   });
   final CameraQuality? initial;
-  final bool legacy, enabled;
+  final bool desktop, legacy, enabled, offerPreview;
   final ValueChanged<CameraQuality?> onSave;
   @override
   State<_QualityEditor> createState() => _QualityEditorState();
@@ -452,7 +798,7 @@ class _QualityEditorState extends State<_QualityEditor> {
       for (final n in choices)
         DropdownMenuItem(value: n, child: Text(n == 0 ? '自动码率' : '$n$unit')),
     ],
-  );
+  ).withEnterHint(widget.desktop);
 
   @override
   Widget build(BuildContext context) => Wrap(
@@ -487,17 +833,35 @@ class _QualityEditorState extends State<_QualityEditor> {
         ' kbps',
         (v) => kbps = v,
       ),
+      if (widget.offerPreview)
+        TextButton.icon(
+          key: const Key('preview-quality'),
+          onPressed: !widget.enabled
+              ? null
+              : () => setState(() {
+                  resolution = 480;
+                  fps = 15;
+                  kbps = 400;
+                }),
+          icon: const Icon(Icons.data_saver_on_outlined, size: 17),
+          label: const Text('省流预设'),
+        ).withEnterHint(widget.desktop),
       FilledButton(
         key: const Key('save-quality'),
         onPressed: widget.enabled
             ? () => widget.onSave(CameraQuality(resolution, fps, kbps))
             : null,
         child: Text(widget.legacy ? '应用单路画质' : '应用画质'),
-      ),
+      ).withEnterHint(widget.desktop),
       if (!widget.legacy)
         TextButton(
           onPressed: widget.enabled ? () => widget.onSave(null) : null,
           child: const Text('恢复自动'),
+        ).withEnterHint(widget.desktop),
+      if (widget.offerPreview)
+        const Text(
+          '省流预设为 480p、15 帧/秒、400 kbps。点击“应用画质”后会更改板端设置，影响所有观看此镜头的终端。',
+          style: TextStyle(fontSize: 12, color: ControlWorkspace.textMuted),
         ),
     ],
   );
