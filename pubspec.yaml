@@ -1,12 +1,15 @@
 name: d1_partner
 description: Android robot SDK integration and editable Flutter screens
 publish_to: none
-version: 2.2.0+126
+version: 2.2.0+191
 environment:
   sdk: '>=3.12.0 <4.0.0'
 dependencies:
+  crypto: ^3.0.7
   flutter:
     sdk: flutter
+  package_info_plus: 9.0.0
+  shared_preferences: 2.5.6
 dev_dependencies:
   flutter_test:
     sdk: flutter

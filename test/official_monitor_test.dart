@@ -9,6 +9,13 @@ class _DemoRobot extends RobotSdk {
   bool get demo => true;
 }
 
+class _HandheldRobot extends _DemoRobot {
+  @override
+  bool get isDesktop => true;
+  @override
+  bool get isPhoneConsole => true;
+}
+
 List<RobotDevice> _devices(int count) => List.generate(
   count,
   (i) => RobotDevice(sn: 'DEMO-$i', name: '巡检设备 $i', online: true, dog: true),
@@ -50,15 +57,154 @@ Widget _wall(
 );
 
 void main() {
-  testWidgets('智身和越疆的电量紧跟在线型号，低于 20% 时标橙色', (t) async {
+  testWidgets('163 同一上装更换机身时监控页更新名称与电量', (t) async {
+    final robot = _DemoRobot();
+    for (final (prefix, label) in [
+      ('02A015', '智元 D1'),
+      ('01A015', '智身 ZSL-1'),
+      ('03A015', '智元/智身 XG'),
+    ]) {
+      final device = RobotDevice(
+        sn: 'same',
+        name: '上装',
+        online: true,
+        dog: true,
+        power: 59,
+        capabilities: {
+          'chassis': {
+            'driver': 'genisom_sdk',
+            'model': 'XG',
+            'state': 'ready',
+            'generation': prefix,
+            'hardwareSn': '${prefix}DEMO00001',
+          },
+        },
+      );
+      await t.pumpWidget(_wall(robot, [device]));
+      await t.pumpAndSettle();
+      expect(find.textContaining('$label 在线  59%'), findsOneWidget);
+      expect(t.takeException(), isNull);
+    }
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('同窗单行分别显示上装 CPU 温度和机身电量，掉线与异常值不沿用', (t) async {
+    final robot = _DemoRobot();
+    Future<void> check(
+      Object? cpu,
+      String expected, {
+      bool board = true,
+      bool body = true,
+    }) async {
+      final device = RobotDevice(
+        sn: 'WALL-CPU',
+        name: '设备',
+        online: board,
+        dog: body,
+        power: 0,
+        capabilities: {
+          'cpuTemperature': cpu,
+          'temperature': 71,
+          'boardTemperature': 39,
+        },
+      );
+      await t.pumpWidget(_wall(robot, [device]));
+      await t.pumpAndSettle();
+      final status = t.widget<Text>(
+        find.byKey(const Key('monitor-status-WALL-CPU')),
+      );
+      expect(status.textSpan!.toPlainText(), endsWith(expected));
+      final spans = (status.textSpan! as TextSpan).children!;
+      for (final span in spans.where(
+        (s) => s.toPlainText().endsWith('%') || s.toPlainText().endsWith('°C'),
+      )) {
+        expect(span.style?.color, Colors.white);
+      }
+      if (board) expect(spans.first.style?.color, consoleAccent);
+      expect(status.maxLines, 1);
+      expect(status.softWrap, isFalse);
+    }
+
+    await check(48.26, '上装在线  48.3°C   |   设备在线  0%');
+    final video = t.element(_feeds);
+    await check(43, '上装在线  43.0°C   |   设备离线  —', body: false);
+    for (final value in [null, '48', double.nan, double.infinity, -51, 201]) {
+      await check(value, '上装在线  —   |   设备在线  0%');
+    }
+    expect(t.element(_feeds), same(video));
+    await check(48, '上装离线  —   |   设备离线  —', board: false);
+    expect(_feeds, findsNothing);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('掌机分屏每个状态行都在各自画面内，越疆缓存和实时电量都直接显示百分比', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(960, 540);
+    addTearDown(t.view.reset);
+    final robot = _HandheldRobot();
+    for (final count in [1, 4, 9, 12, 16]) {
+      final devices = List.generate(
+        count,
+        (i) => RobotDevice(
+          sn: 'X1-$i',
+          name: '越疆 $i',
+          online: true,
+          dog: true,
+          power: 99,
+          capabilities: {
+            'cpuTemperature': 40 + i,
+            'chassis': const {
+              'driver': 'dobot_x1',
+              'model': 'miniQuadW',
+              'variant': 'wheeled',
+              'state': 'ready',
+              'generation': '1',
+            },
+            'x1Sample': {'at': 1788791982000, 'power': 20 + i, 'live': i.isOdd},
+          },
+        ),
+      );
+      await t.pumpWidget(_wall(robot, devices));
+      await t.pumpAndSettle();
+      for (var i = 0; i < count; i++) {
+        final line = find.byKey(ValueKey('monitor-status-X1-$i'));
+        final tile = find.byKey(ValueKey('monitor-X1-$i'));
+        final status = t.widget<Text>(line);
+        final label = status.textSpan!.toPlainText();
+        expect(label, contains('上装在线  ${40 + i}.0°C'));
+        expect(label, endsWith('  ${20 + i}%'));
+        final spans = (status.textSpan! as TextSpan).children!;
+        expect(spans.last.style?.color, Colors.white);
+        expect(
+          spans.firstWhere((s) => s.toPlainText().endsWith('°C')).style?.color,
+          Colors.white,
+        );
+        expect(label, isNot(contains('上次')));
+        expect(label, isNot(contains('\n')));
+        expect(label, isNot(contains('99%')));
+        expect(status.maxLines, 1);
+        final box = t.renderObject<RenderBox>(line);
+        final bounds = t.getRect(tile);
+        expect(bounds.contains(box.localToGlobal(Offset.zero)), isTrue);
+        expect(
+          bounds.contains(box.localToGlobal(box.size.bottomRight(Offset.zero))),
+          isTrue,
+        );
+      }
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets('智身和越疆的电量紧跟在线型号，包含低电量在内均用白字', (t) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(960, 860);
     addTearDown(t.view.reset);
     final robot = _DemoRobot();
     for (final (driver, model, variant, label, power) in [
-      ('genisom_sdk', 'XG', '', '智身 XG', 63.7),
-      ('genisom_sdk', 'XGW', '', '智身 XGW', 19.0),
-      ('genisom_sdk', 'XGWHSPD', '', '智身 XGWHSPD', 0.0),
+      ('genisom_sdk', 'XG', '', '智元/智身 XG', 63.7),
+      ('genisom_sdk', 'XGW', '', '智元/智身 XGW', 19.0),
+      ('genisom_sdk', 'XGWHSPD', '', '智元/智身 XGWHSPD', 0.0),
       ('dobot_x1', 'miniQuad', 'legged', 'X1 点足', 20.0),
       ('dobot_x1', 'miniQuadW', 'wheeled', 'X1 轮足', 100.0),
     ]) {
@@ -80,13 +226,12 @@ void main() {
       );
       await t.pumpWidget(_wall(robot, [device]));
       await t.pumpAndSettle();
-      final badge = find.textContaining('$label 在线  ${power.round()}%');
+      final suffix = driver == 'dobot_x1' ? ' · 只读' : '';
+      final badge = find.textContaining('$label 在线$suffix  ${power.round()}%');
       expect(badge, findsOneWidget);
       final spans = (t.widget<Text>(badge).textSpan! as TextSpan).children!;
-      expect(
-        spans.last.style!.color,
-        power < 20 ? Colors.orangeAccent : consoleAccent,
-      );
+      expect(spans.last.style!.color, Colors.white);
+      expect(spans[spans.length - 2].style!.color, consoleAccent);
     }
     await t.pumpWidget(const SizedBox.shrink());
   });
@@ -162,14 +307,17 @@ void main() {
       ]),
     );
     await t.pumpAndSettle();
-    for (final label in ['智身 XG 在线', '宇树 Go2 在线', 'X1 轮足 在线', '离线中']) {
+    for (final label in ['智元/智身 XG 在线', '宇树 Go2 在线', 'X1 轮足 在线', '设备离线']) {
       final match = find.textContaining(label);
       expect(match, findsOneWidget);
       final title = t.widget<Text>(match).textSpan! as TextSpan;
       expect(title.children!.first.style!.color, consoleAccent);
       expect(
-        title.children!.last.style!.color,
-        label == '离线中' ? isNot(consoleAccent) : equals(consoleAccent),
+        title.children!
+            .firstWhere((s) => s.toPlainText().contains(label))
+            .style!
+            .color,
+        label == '设备离线' ? isNot(consoleAccent) : equals(consoleAccent),
       );
     }
     expect(find.byTooltip('演示 · 上装在线 · 宇树 Go2 · 待授权'), findsOneWidget);
@@ -202,12 +350,12 @@ void main() {
       name: '上装一号',
       online: true,
       power: 57,
-      previousDogModel: '智身 XGW',
+      previousDogModel: '智元/智身 XGW',
     );
     const down = RobotDevice(
       sn: 'DEMO-1',
       name: '上装一号',
-      previousDogModel: '智身 XGW',
+      previousDogModel: '智元/智身 XGW',
     );
     Future<void> show(RobotDevice device) async {
       await t.pumpWidget(_wall(robot, [device], onOpen: opened.add));
@@ -216,21 +364,21 @@ void main() {
 
     await show(bare);
     expect(_visible(t), ['DEMO-1']);
-    expect(find.textContaining('离线中'), findsOneWidget);
+    expect(find.textContaining('设备离线'), findsOneWidget);
     await t.tap(find.byKey(const ValueKey('monitor-DEMO-1')));
     expect(opened, isEmpty);
     final video = t.element(_feeds);
     await show(connected);
-    expect(find.textContaining('智身 XGW 在线  57%'), findsOneWidget);
+    expect(find.textContaining('智元/智身 XGW 在线  57%'), findsOneWidget);
     expect(t.element(_feeds), same(video));
     await show(lost);
     expect(t.element(_feeds), same(video));
-    expect(find.textContaining('离线中'), findsOneWidget);
+    expect(find.textContaining('设备离线'), findsOneWidget);
     expect(find.textContaining('%'), findsNothing);
     await show(down);
     expect(_visible(t), isEmpty);
     expect(find.textContaining('上装离线'), findsOneWidget);
-    expect(find.textContaining('离线中'), findsOneWidget);
+    expect(find.textContaining('设备离线'), findsOneWidget);
     expect(find.textContaining('上次'), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });

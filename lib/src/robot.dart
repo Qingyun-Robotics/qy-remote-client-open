@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -38,6 +39,40 @@ class RobotException implements Exception {
   String toString() => message;
 }
 
+/// X1-W sample time comes from the board. Never replace it with the time
+/// a cached status was displayed, and never pass history back into control.
+class X1Reading {
+  const X1Reading._(this.at, this.live, this.power);
+  final DateTime at;
+  final bool live;
+  final int power;
+
+  static X1Reading? read(RobotChassis? body, Object? source) {
+    if (body == null ||
+        !body.isX1 ||
+        body.model != 'miniQuadW' ||
+        !body.ready ||
+        source is! Map ||
+        source['live'] is! bool)
+      return null;
+    final stamp = source['at'];
+    if (stamp is! int || stamp <= 0 || stamp > 253402300799999) return null;
+    final level = source['power'];
+    final pct =
+        level is num && level >= 0 && level <= 100 && level == level.round()
+        ? level.round()
+        : null;
+    if (pct == null) return null;
+    return X1Reading._(
+      DateTime.fromMillisecondsSinceEpoch(stamp),
+      source['live'] == true,
+      pct,
+    );
+  }
+
+  String get powerText => '$power%';
+}
+
 class RobotDevice {
   const RobotDevice({
     required this.sn,
@@ -48,6 +83,7 @@ class RobotDevice {
     this.online = false,
     this.dog = false,
     this.previousDogModel,
+    this.bodyPreference,
     this.power,
     this.model = 'D1',
     this.capabilities = const {},
@@ -64,33 +100,70 @@ class RobotDevice {
 
   // Display-only history, never propagated to capabilities or approvals.
   final String? previousDogModel;
-  RobotDevice withAlias(String value, {String? lastModel}) =>
-      alias == value && (lastModel == null || lastModel == previousDogModel)
-      ? this
-      : RobotDevice(
-          sn: sn,
-          name: name,
-          alias: value,
-          previousDogModel: lastModel ?? previousDogModel,
-          remark: remark,
-          enabled: enabled,
-          online: online,
-          dog: dog,
-          power: power,
-          model: model,
-          capabilities: capabilities,
-        );
+  final BodyPreference? bodyPreference;
+  RobotDevice withAlias(
+    String value, {
+    String? lastModel,
+    Map<String, BodyProduct>? products,
+  }) {
+    final key = products == null || products.isEmpty
+        ? null
+        : chassis?.bodyIdentity?.key;
+    final selected = products?[key];
+    final choice = products == null
+        ? bodyPreference
+        : key == null || selected == null
+        ? null
+        : (key: key, product: selected);
+    return alias == value &&
+            choice == bodyPreference &&
+            (lastModel == null || lastModel == previousDogModel)
+        ? this
+        : RobotDevice(
+            sn: sn,
+            name: name,
+            alias: value,
+            previousDogModel: lastModel ?? previousDogModel,
+            bodyPreference: choice,
+            remark: remark,
+            enabled: enabled,
+            online: online,
+            dog: dog,
+            power: power,
+            model: model,
+            capabilities: capabilities,
+          );
+  }
 
   final Map<String, dynamic> capabilities;
-  RobotChassis? get chassis => RobotChassis.read(capabilities);
+  RobotChassis? get chassis =>
+      RobotChassis.read(capabilities, preference: bodyPreference);
   String get boardModelLabel => model == 'D1' ? d1DisplayName : model;
   String get chassisLabel => chassis?.label ?? boardModelLabel;
+  X1Reading? get x1Reading =>
+      bodyOnline ? X1Reading.read(chassis, capabilities['x1Sample']) : null;
   bool get boardOnline => enabled && online;
   String get boardStatus => !enabled
       ? '上装已停用'
       : boardOnline
       ? '上装在线'
       : '上装离线';
+
+  String get boardCpuTemperatureText =>
+      _temperatureText('cpuTemperature', boardOnline);
+  String get bodyTemperatureText => _temperatureText('temperature', bodyOnline);
+
+  String _temperatureText(String key, bool connected) {
+    final value = capabilities[key];
+    return connected &&
+            value is num &&
+            value.isFinite &&
+            value >= -50 &&
+            value <= 200
+        ? '${value.toStringAsFixed(1)}°C'
+        : '—';
+  }
+
   bool get dogConnected => boardOnline && dog && (chassis?.ready ?? true);
   bool get _pendingGo2 =>
       boardOnline && chassis?.isGo2 == true && chassis?.state == 'waiting';
@@ -127,6 +200,8 @@ class RobotDevice {
   bool get upperOnly =>
       boardOnline &&
       _authorized &&
+      chassis?.isX1 != true &&
+      chassis?.readOnly != true &&
       !dog &&
       !bodyOnline &&
       !_pendingGo2 &&
@@ -156,6 +231,8 @@ class RobotDevice {
     if (!boardOnline) return '状态未知';
     if (boardBoundGo2) return '已连接';
     if (_pendingGo2) return chassis!.stateLabel;
+    if (bodyOnline && chassis?.monitorOnly == true)
+      return '已连接 · ${chassis!.stateLabel}';
     if (capabilities['occupied'] == true && chassis?._label == null)
       return '状态未知';
     if (bodyOnline) return '已连接';
@@ -179,6 +256,7 @@ class RobotDevice {
   String get dogSummary {
     if (!bodyOnline) return '离线中';
     final model = dogModel;
+    if (model != null && chassis?.monitorOnly == true) return '$model 在线 · 只读';
     return model == null ? '机器狗在线' : '$model 在线';
   }
 
@@ -190,6 +268,8 @@ class RobotDevice {
       (supportsMaintenance || capabilities['canProvisionWifi'] == true);
   bool get canUpgradeBoard =>
       supportsMaintenance || model == 'D1' && capabilities['canOta'] == true;
+  bool get canUnbind =>
+      supportsMaintenance || model == 'D1' && capabilities['canUnbind'] == true;
   bool get canRename =>
       capabilities['canRename'] == true || supportsMaintenance;
   bool get supportsMaintenance =>
@@ -225,8 +305,17 @@ class RobotDevice {
 /// 单个 Flutter 引擎使用一个实例。服务地址由项目方提供，空值仅演示界面。
 enum DesktopModeStep { ready, login }
 
-/// Signed, normalized stick positions. Positive Y points forward.
+/// Signed stick positions. Positive Y points forward. The legacy [turn]
+/// field carries right-stick X, which is lateral on X1-W.
 typedef GamepadSample = ({Offset left, double turn});
+
+extension StickPosition on GamepadSample {
+  static const deadZone = 0.05;
+  bool get centered =>
+      left.dx.abs() < deadZone &&
+      left.dy.abs() < deadZone &&
+      turn.abs() < deadZone;
+}
 
 enum GamepadButton { up, down, left, right, a, b, x, y }
 
@@ -235,6 +324,9 @@ typedef GamepadKey = ({GamepadButton button, bool down});
 class RobotSdk {
   Stream<GamepadKey?>? get gamepadKeys => null;
   Stream<GamepadSample?>? get gamepad => null;
+  // A host with a queued native input stream must discard deflections
+  // captured before the matching stop receipt, even if delivered later.
+  void discardQueuedStickMotion() {}
   SoftwareUpdater? get appUpdater => null;
   WifiSetup? get wifiSetup => null;
   WifiScanner? get wifiScanner => null;
@@ -243,6 +335,8 @@ class RobotSdk {
   /// The console layout and the session transport are independent.
   bool get consoleLayout => isDesktop || isPhoneConsole;
   bool get isDesktop => false;
+  bool get supportsGpsMap => false;
+  bool get supportsDeviceLogs => false;
   bool get isPhoneConsole => false;
   // Desktop only. This is a local preview choice, never an encoder setting.
   bool preferRearPreview = false;
@@ -250,6 +344,10 @@ class RobotSdk {
   // controls must consult usesLan(sn), never infer a fleet-wide route.
   bool lanOnly = false;
   bool usesLan(String sn) => lanOnly;
+
+  // Null indicates that this device has no negotiated video-direct option.
+  bool? peerVideoAuto(String sn) => null;
+  void selectPeerVideo(String sn, bool automatic) {}
   bool onBackupCloud(String sn) => false;
   Listenable? get routeFailures => null;
   bool get cloudExpired => false;
@@ -271,6 +369,7 @@ class RobotSdk {
 
   /// 构建时限定维护入口。服务端仍须独立校验账号、设备和操作权限。
   bool get deviceAdmin => demo || const bool.fromEnvironment('QY_DEVICE_ADMIN');
+  bool get deviceUnbindEnabled => deviceAdmin;
   bool get networkAdmin =>
       demo || const bool.fromEnvironment('QY_NETWORK_ADMIN');
   bool get otaAdmin => demo || const bool.fromEnvironment('QY_OTA_ADMIN');
@@ -300,6 +399,7 @@ class RobotSdk {
         'chassis': {
           'driver': 'genisom_sdk',
           'model': 'XG',
+          'hardwareSn': '01A015DEMO00001',
           'state': 'ready',
           'generation': '1',
           'actions': [
@@ -375,7 +475,8 @@ class RobotSdk {
     if (!_loggedIn) throw const RobotException('请先登录', expired: true);
     if (demo) throw const RobotException('演示数据不可用');
     final permitted = switch (name) {
-      'deviceBind' || 'deviceUnbind' || 'deviceUpdate' => deviceAdmin,
+      'deviceBind' || 'deviceUpdate' => deviceAdmin,
+      'deviceUnbind' => deviceUnbindEnabled,
       'networkSwitch' || 'wifiProvision' || 'wifiCheck' => networkAdmin,
       'deviceOtaStart' || 'deviceOtaCancel' => otaAdmin,
       _ => true,
@@ -412,6 +513,7 @@ class RobotSdk {
   Map<String, Object> get _loginOptions => {
     'endpoint': _server,
     if (deviceAdmin) 'deviceAdmin': true,
+    if (!deviceAdmin && deviceUnbindEnabled) 'deviceUnbind': true,
     if (networkAdmin) 'networkAdmin': true,
     if (otaAdmin) 'otaAdmin': true,
   };
@@ -449,6 +551,24 @@ class RobotSdk {
 
   Future<String?> rememberedAccount() async =>
       canRememberLogin ? await _call('rememberedAccount') as String? : null;
+
+  /// A false result means the password was changed, but the local saved
+  /// login could not be cleared. A rejected change throws RobotException.
+  Future<bool> changePassword(
+    String currentPassword,
+    String newPassword,
+  ) async {
+    if (lanOnly || demo || cloudExpired) {
+      throw const RobotException('请先登录云端账号');
+    }
+    final result = await _feature('changePassword', {
+      'currentPassword': currentPassword,
+      'newPassword': newPassword,
+      'confirmed': true,
+    });
+    if (result is! bool) throw const RobotException('未能确认修改结果，请检查网络');
+    return result;
+  }
 
   Future<void> forgetLogin() async {
     if (canRememberLogin) await _call('forgetLogin');
@@ -635,6 +755,14 @@ class RobotSdk {
     return chassis.isGo2 && (await go2Status(device.sn)).matches(chassis);
   }
 
+  Widget? pendingControlPicture(String sn) => null;
+  Widget? prepareControlPicture(String sn) => null;
+  void cancelControlPicture() {}
+
+  // Session events only request a fresh status. They never carry permission.
+  Listenable? get controlUpdates => null;
+  Future<void> stopWallForControl(String sn) => stopMonitors();
+
   Future<void> stopMonitors() async {
     if (!demo) await _call('stopMonitors');
   }
@@ -666,11 +794,23 @@ class RobotSdk {
   int controlVideoEpoch = 0;
 
   /// 摇杆每 20 ms 采样，松开必须立即 stop。实际执行以设备为准。
-  Future<void> move(List<double> axes) => _move(axes, null);
+  Future<void> move(List<double> axes) => _move(axes);
 
-  Future<void> moveGo2(List<double> axes, String level) => _move(axes, level);
+  Future<void> moveGo2(List<double> axes, String level) =>
+      _move(axes, level: level);
 
-  Future<void> _move(List<double> axes, String? level) async {
+  Future<void> moveX1(List<double> axes, int ratio) =>
+      _move(axes, ratio: ratio);
+
+  Future<void> _move(List<double> axes, {String? level, int? ratio}) async {
+    if (ratio != null &&
+        (!const {50, 75, 100}.contains(ratio) ||
+            level != null ||
+            axes.length != 4 ||
+            axes.last != 0)) {
+      await stop();
+      throw const RobotException('X1-W 速度档位或方向无效');
+    }
     if (level != null && !const {'low', 'standard', 'high'}.contains(level)) {
       await stop();
       throw const RobotException('Go2 速度档位无效');
@@ -682,6 +822,7 @@ class RobotSdk {
     if (!demo) {
       await _call('move', {
         'axes': List<double>.of(axes),
+        if (ratio != null) 'x1Speed': ratio,
         if (level != null) 'go2Speed': level,
         'videoEpoch': controlVideoEpoch,
       });
@@ -690,6 +831,28 @@ class RobotSdk {
 
   Future<void> stop() async {
     if (!demo) await _call('stop');
+  }
+
+  Future<({bool open, bool? available})> x1Obstacle(
+    String sn, {
+    bool? open,
+  }) async {
+    final result = await _call('x1Obstacle', {
+      'sn': sn,
+      'name': open == null
+          ? 'get'
+          : open
+          ? 'on'
+          : 'off',
+    });
+    if (result is! Map || result['open'] is! bool)
+      throw const RobotException('未读到机身避障状态');
+    return (
+      open: result['open'] as bool,
+      available: result['available'] is bool
+          ? result['available'] as bool
+          : null,
+    );
   }
 
   Future<void> checkedPosture(String sn, String name) async {
@@ -733,7 +896,31 @@ class RobotSdk {
     if (!demo) await _call('leave');
   }
 
+  double _demoSpeaker = 1;
+
+  // The deployed cloud and LAN protocols encode 100% as 10.0. Keep that
+  // conversion at the transport boundary. UI values are always 0..100.
+  Future<double> robotVolumePercent() async =>
+      ((await robotVolume()) * 10).roundToDouble();
+
+  Future<void> setRobotVolumePercent(int percent) {
+    RangeError.checkValueInInterval(percent, 0, 100, 'percent');
+    return action('speakerGain', (percent / 10).toStringAsFixed(1));
+  }
+
+  Future<double> robotVolume() async {
+    _checkBoard();
+    if (demo) return _demoSpeaker;
+    final raw = await _feature('audioGains', {});
+    final value = raw is Map ? raw['speakerGain'] : null;
+    if (value is! num || !value.isFinite || value < 0 || value > 10) {
+      throw const RobotException('机器人音量未确认');
+    }
+    return value.toDouble();
+  }
+
   Future<void> action(String name, [String value = '']) async {
+    if (demo && name == 'speakerGain') _demoSpeaker = double.parse(value);
     if (!demo) {
       await _call('action', {
         'name': name,

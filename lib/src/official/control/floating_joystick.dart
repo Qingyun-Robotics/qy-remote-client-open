@@ -2,9 +2,71 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'control_glass.dart';
 import 'control_workspace.dart';
+
+/// 本机界面偏好。读取完成之前不挂载触摸区，实体输入不依赖这里的状态。
+mixin VirtualJoystickPreference<T extends StatefulWidget> on State<T> {
+  static const _key = 'qy.ui.showVirtualJoysticks';
+  bool? _visibleSticks;
+  bool _savingSticks = false;
+
+  bool get showVirtualJoysticks => _visibleSticks == true;
+
+  @override
+  void initState() {
+    super.initState();
+    _readSticks();
+  }
+
+  Future<void> _readSticks() async {
+    var visible = true;
+    try {
+      visible = (await SharedPreferences.getInstance()).getBool(_key) ?? true;
+    } catch (_) {
+      // 本地存储不可用时仍允许触屏操作。
+    }
+    if (mounted) setState(() => _visibleSticks = visible);
+  }
+
+  Future<void> _saveSticks(bool value) async {
+    if (_savingSticks || _visibleSticks == null) return;
+    // 在设置面板仍打开时完成显示切换，存储返回后不再移除触摸区。
+    setState(() {
+      _visibleSticks = value;
+      _savingSticks = true;
+    });
+    var saved = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      saved = await prefs.setBool(_key, value);
+    } catch (_) {
+      // 当前页面仍可切换，退出后不保证记住选择。
+    }
+    if (!mounted) return;
+    setState(() => _savingSticks = false);
+    if (!saved) {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(const SnackBar(content: Text('摇杆显示已切换，未能保存到本机')));
+    }
+  }
+
+  Widget joystickVisibilitySwitch() => Material(
+    type: MaterialType.transparency,
+    child: SwitchListTile(
+      key: const Key('show-virtual-joysticks'),
+      contentPadding: EdgeInsets.zero,
+      title: const Text('显示虚拟摇杆'),
+      subtitle: const Text('关闭后仍可使用实体摇杆'),
+      activeThumbColor: ControlWorkspace.accent,
+      value: _visibleSticks ?? true,
+      onChanged: _savingSticks || _visibleSticks == null ? null : _saveSticks,
+    ),
+  );
+}
 
 /// 在圆盘内按下建立原点，滑出后仍跟踪同一触点。右侧仅接收水平位移。
 class FloatingJoystick extends StatefulWidget {

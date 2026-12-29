@@ -200,6 +200,49 @@ Widget _content(
 );
 
 extension _Dashboard on _DeviceSettingsPageState {
+  Widget? _bodyModelAction(RobotDevice d) {
+    final id = d.chassis?.bodyIdentity;
+    if (id == null ||
+        id.confirmed ||
+        !d.bodyOnline ||
+        !owner._bodyProductsReady)
+      return null;
+    return PopupMenuButton<String>(
+      key: const Key('body-model-choice'),
+      tooltip: '指定机身型号',
+      enabled: !_busy,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 180),
+      icon: const Icon(Icons.expand_more_rounded, size: 22),
+      initialValue: id.manual ? id.product?.name : 'auto',
+      itemBuilder: (_) => [
+        const PopupMenuItem(value: 'auto', child: Text('自动识别')),
+        for (final product in BodyProduct.values)
+          PopupMenuItem(value: product.name, child: Text(product.label)),
+      ],
+      onSelected: (value) async {
+        // A different dog can be attached while the menu is open.
+        final current = widget.device;
+        if (!mounted ||
+            _hidden ||
+            current == null ||
+            !current.bodyOnline ||
+            current.chassis?.bodyIdentity?.key != id.key)
+          return;
+        final product = BodyProduct.values
+            .where((p) => p.name == value)
+            .firstOrNull;
+        try {
+          await owner._saveProduct(id.key, product);
+          if (mounted)
+            owner._notify(product == null ? '已恢复自动识别' : '本机已记住该机身型号');
+        } catch (e) {
+          _failure(e);
+        }
+      },
+    );
+  }
+
   Widget _dashboard(
     BuildContext context,
     RobotDevice d,
@@ -312,7 +355,19 @@ extension _Dashboard on _DeviceSettingsPageState {
       ),
     );
     final chassis = d.chassis;
+    final showAddresses = _showAddresses(d);
+    final noIp = _loadingAddresses ? '读取中…' : '—';
     final extras = <String, String>{
+      if (showAddresses) ...{
+        'Wi-Fi IP': _addresses?.wifi ?? noIp,
+        _addresses?.generation == '4G' ? '4G IP' : '5G IP':
+            _addresses?.cellular ?? noIp,
+        if (_addresses?.wired.isNotEmpty == true)
+          for (final e in _addresses!.wired.entries)
+            '有线 IP · ${e.key}': e.value.isEmpty ? '—' : e.value.join('\n')
+        else
+          '有线 IP': noIp,
+      },
       if (d.dogConnected && chassis != null && chassis.hardwareSn.isNotEmpty)
         '机身编号': chassis.hardwareSn,
       if (d.capabilities['cameras'] case final int count) '摄像头': '$count 路',
@@ -336,10 +391,28 @@ extension _Dashboard on _DeviceSettingsPageState {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('设备信息', style: _heading),
+          Row(
+            children: [
+              const Expanded(child: Text('设备信息', style: _heading)),
+              if (showAddresses &&
+                  d.boardOnline &&
+                  !robot.lanOnly &&
+                  !robot.cloudExpired)
+                IconButton(
+                  tooltip: '刷新上装 IP',
+                  constraints: const BoxConstraints.tightFor(
+                    width: 36,
+                    height: 36,
+                  ),
+                  padding: EdgeInsets.zero,
+                  onPressed: _loadingAddresses ? null : _readAddresses,
+                  icon: const Icon(Icons.refresh_rounded, size: 21),
+                ),
+            ],
+          ),
           const SizedBox(height: 6),
           deviceRow('上装型号', d.boardModelLabel),
-          deviceRow('机器狗型号', d.dogModel ?? '未识别'),
+          deviceRow('机器狗型号', d.dogModel ?? '未识别', action: _bodyModelAction(d)),
           deviceRow('机身连接', d.dogStatus, dot: d.dogConnected),
           if (d.lastDogModel case final model?) deviceRow('上次识别', model),
           if (d.upperOnly && robot.isDesktop)
@@ -400,7 +473,10 @@ extension _Dashboard on _DeviceSettingsPageState {
           rightFlex: 45,
         ),
         const SizedBox(height: 18),
-        if (d.canUpgradeBoard || robot.appUpdater != null || d.canProvisionWifi)
+        if (d.canUpgradeBoard ||
+            robot.appUpdater != null ||
+            d.canProvisionWifi ||
+            _canUnbind(d))
           _maintenance(context, d, compact)
         else
           const Text('此型号仅支持查看资料和只读监看。'),
@@ -411,7 +487,8 @@ extension _Dashboard on _DeviceSettingsPageState {
   });
 
   Widget _metrics(RobotDevice d, double width) {
-    final power = d.batteryPercent;
+    final reading = d.x1Reading;
+    final power = reading != null ? reading.power : d.batteryPercent;
     final tiny = width < 410;
     final small = width < 490;
     final pad = tiny
@@ -419,17 +496,6 @@ extension _Dashboard on _DeviceSettingsPageState {
         : small
         ? 12.0
         : 17.0;
-    String temperature(String key, bool online) {
-      final value = d.capabilities[key];
-      return online &&
-              value is num &&
-              value.isFinite &&
-              value >= -50 &&
-              value <= 200
-          ? '${value.toStringAsFixed(1)}°C'
-          : '—';
-    }
-
     Widget metric(
       IconData icon,
       String name,
@@ -463,6 +529,7 @@ extension _Dashboard on _DeviceSettingsPageState {
               child: Text(
                 text,
                 style: TextStyle(
+                  color: text == '—' ? null : Colors.white,
                   fontSize: tiny
                       ? 26
                       : small
@@ -500,24 +567,17 @@ extension _Dashboard on _DeviceSettingsPageState {
             battery: true,
           ),
           SizedBox(width: tiny ? 6 : 10),
-          metric(
-            Icons.memory_outlined,
-            '上装 CPU 温度',
-            temperature('cpuTemperature', d.boardOnline),
-          ),
-          SizedBox(width: tiny ? 6 : 10),
-          metric(
-            Icons.thermostat_outlined,
-            '机身温度',
-            temperature('temperature', d.bodyOnline),
-          ),
+          metric(Icons.memory_outlined, '上装 CPU 温度', d.boardCpuTemperatureText),
+          if (d.chassis?.isX1 != true) ...[
+            SizedBox(width: tiny ? 6 : 10),
+            metric(Icons.thermostat_outlined, '机身温度', d.bodyTemperatureText),
+          ],
         ],
       ),
     );
   }
 
   Widget _maintenance(BuildContext context, RobotDevice d, bool compact) {
-    final edit = d.supportsMaintenance && !_busy && robot.deviceAdmin;
     Widget action(IconData icon, String label, VoidCallback? onPressed) =>
         OutlinedButton.icon(
           style: OutlinedButton.styleFrom(
@@ -552,12 +612,6 @@ extension _Dashboard on _DeviceSettingsPageState {
             spacing: 14,
             runSpacing: 8,
             children: [
-              if (d.supportsMaintenance)
-                action(
-                  Icons.edit_outlined,
-                  '编辑资料',
-                  edit ? () => _switch(_Section.edit) : null,
-                ),
               if (d.canUpgradeBoard || robot.appUpdater != null)
                 action(
                   Icons.system_update_alt_rounded,
@@ -581,11 +635,11 @@ extension _Dashboard on _DeviceSettingsPageState {
                       ? () => owner._provision(context, d)
                       : null,
                 ),
-              if (d.supportsMaintenance)
+              if (_canUnbind(d))
                 action(
                   Icons.link_off_rounded,
                   '解绑设备',
-                  edit ? () => _switch(_Section.unbind) : null,
+                  _busy ? null : () => _switch(_Section.unbind),
                 ),
             ],
           ),
@@ -594,125 +648,183 @@ extension _Dashboard on _DeviceSettingsPageState {
     );
   }
 
-  Widget _otaDashboard(BuildContext context, RobotDevice d) =>
-      _content(context, 'ota', (width, split, compact) {
-        final updater = robot.appUpdater;
-        final board = _firmwareCard(d, compact);
-        final tasks = _ota?.tasks ?? const <RobotOtaTask>[];
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (updater != null)
-              _twoColumns(_softwareCard(updater, compact), board, split: split)
-            else
-              board,
-            if (d.canUpgradeBoard) ...[
-              const SizedBox(height: 22),
-              ConsolePanel(
-                padding: EdgeInsets.all(compact ? 16 : 24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _sectionHeader('升级记录', Icons.history_rounded),
-                    const Divider(height: 36),
-                    if (tasks.isEmpty)
-                      Padding(
-                        padding: EdgeInsets.symmetric(
-                          vertical: compact ? 16 : 26,
-                        ),
-                        child: Column(
-                          children: [
-                            const Icon(
-                              Icons.history_rounded,
-                              size: 66,
-                              color: Colors.white54,
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              _reading
-                                  ? '正在获取记录'
-                                  : _ota == null
-                                  ? '尚未获取升级记录'
-                                  : '暂无升级记录',
-                              style: _caption,
-                            ),
-                          ],
-                        ),
-                      ),
-                    for (final (index, task) in tasks.indexed) ...[
-                      if (index > 0) const Divider(height: 32),
-                      Text(
-                        '${task.version} · ${task.label}　${task.progress}%',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 16,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      LinearProgressIndicator(
-                        value: task.progress / 100,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      const SizedBox(height: 14),
-                      _historyNotes(task.notes, compact),
-                      const SizedBox(height: 8),
-                      Text(
-                        '最近更新　${_time(task.updatedAt)}',
-                        style: const TextStyle(color: _muted, fontSize: 13),
-                      ),
-                      if (!task.finished &&
-                          (task.lastReportedAt == null ||
-                              DateTime.now()
-                                      .difference(task.lastReportedAt!)
-                                      .inSeconds >
-                                  90))
-                        const Text('等待设备回报，当前结果尚未确认'),
-                      if (task.id == _pendingCancellation && !task.finished)
-                        const Text('取消申请待确认')
-                      else if (task.canCancel && robot.otaAdmin)
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: TextButton(
-                            onPressed: _busy || _reading || _error != null
-                                ? null
-                                : () => _cancel(d, task),
-                            child: const Text('取消任务'),
-                          ),
-                        ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ],
-        );
-      });
-
-  Widget _historyNotes(String notes, bool compact) {
-    const label = Text(
-      '更新说明',
-      style: TextStyle(color: _muted, fontSize: 15, height: 1.5),
-    );
-    final body = Text(
-      notes.isEmpty ? '暂无更新说明' : notes,
-      style: TextStyle(
-        color: notes.isEmpty ? _muted : _ink,
-        fontSize: 15,
-        height: 1.5,
-      ),
-    );
-    if (compact) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [label, const SizedBox(height: 4), body],
-      );
-    }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _otaDashboard(
+    BuildContext context,
+    RobotDevice d,
+  ) => _content(context, 'ota', (width, split, compact) {
+    final updater = robot.appUpdater;
+    final board = _firmwareCard(d, compact);
+    final tasks = _ota?.tasks ?? const <RobotOtaTask>[];
+    // The server lists newest first. Keep in-flight tasks reachable even
+    // when a legacy response returns an older task out of order.
+    final visible = _allOtaTasks
+        ? tasks
+        : [
+            for (final (index, task) in tasks.indexed)
+              if (index < 3 || !task.finished) task,
+          ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        label,
-        const SizedBox(width: 16),
-        Expanded(child: body),
+        if (updater != null)
+          _twoColumns(_softwareCard(updater, compact), board, split: split)
+        else
+          board,
+        if (d.canUpgradeBoard) ...[
+          const SizedBox(height: 22),
+          ConsolePanel(
+            padding: EdgeInsets.all(compact ? 16 : 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _sectionHeader('升级记录', Icons.history_rounded),
+                const Divider(height: 24),
+                if (tasks.isEmpty)
+                  Padding(
+                    padding: EdgeInsets.symmetric(vertical: compact ? 16 : 26),
+                    child: Column(
+                      children: [
+                        const Icon(
+                          Icons.history_rounded,
+                          size: 66,
+                          color: Colors.white54,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _reading
+                              ? '正在获取记录'
+                              : _ota == null
+                              ? '尚未获取升级记录'
+                              : '暂无升级记录',
+                          style: _caption,
+                        ),
+                      ],
+                    ),
+                  ),
+                for (final (index, task) in visible.indexed) ...[
+                  if (index > 0) const Divider(height: 18),
+                  if (task.finished)
+                    _otaTaskRow(d, task)
+                  else
+                    ValueListenableBuilder<RobotOtaStatus?>(
+                      key: ValueKey('ota-live-${task.id}'),
+                      valueListenable: _otaUpdates,
+                      builder: (_, state, _) => _otaTaskRow(
+                        d,
+                        state?.tasks
+                                .where((t) => t.id == task.id)
+                                .firstOrNull ??
+                            task,
+                      ),
+                    ),
+                ],
+                if (_allOtaTasks || visible.length < tasks.length)
+                  Align(
+                    child: TextButton.icon(
+                      onPressed: _toggleOtaHistory,
+                      icon: Icon(
+                        _allOtaTasks ? Icons.expand_less : Icons.expand_more,
+                      ),
+                      label: Text(
+                        _allOtaTasks ? '收起记录' : '查看全部 ${tasks.length} 条记录',
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  });
+
+  Widget _otaTaskRow(RobotDevice device, RobotOtaTask task) {
+    final problem = task.problem;
+    final pendingCancel = task.id == _pendingCancellation && !task.finished;
+    final stale =
+        !task.finished &&
+        (task.lastReportedAt == null ||
+            DateTime.now().difference(task.lastReportedAt!).inSeconds > 90);
+    final (icon, color) = switch (task.status) {
+      'succeeded' => (Icons.check_circle_outline, _accent),
+      'cancelled' => (Icons.cancel_outlined, _muted),
+      'failed' ||
+      'rollback_failed' => (Icons.error_outline, const Color(0xffff8787)),
+      'rolled_back' => (Icons.restore_rounded, const Color(0xffffbc62)),
+      _ => (Icons.schedule, _ink),
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Icon(icon, color: color, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Wrap(
+                spacing: 16,
+                runSpacing: 3,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '${task.version} · ${task.label}${task.finished ? '' : '  ${task.progress}%'}',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 15,
+                    ),
+                  ),
+                  Text(
+                    _time(task.updatedAt),
+                    style: const TextStyle(color: _muted, fontSize: 13),
+                  ),
+                ],
+              ),
+            ),
+            Tooltip(
+              message: '升级问题反馈',
+              child: TextButton(
+                key: ValueKey('ota-feedback-${task.id}'),
+                onPressed: _busy ? null : () => _otaFeedback(device, task),
+                child: const Text('反馈'),
+              ),
+            ),
+          ],
+        ),
+        if (problem != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 30, bottom: 4),
+            child: Text(
+              problem,
+              style: const TextStyle(color: _muted, fontSize: 14),
+            ),
+          ),
+        if (!task.finished) ...[
+          const SizedBox(height: 6),
+          LinearProgressIndicator(
+            value: task.progress / 100,
+            borderRadius: BorderRadius.circular(4),
+          ),
+          if (stale || pendingCancel || task.canCancel && robot.otaAdmin)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (stale) const Text('等待设备回报，当前结果尚未确认'),
+                  if (pendingCancel)
+                    const Text('取消申请待确认')
+                  else if (task.canCancel && robot.otaAdmin)
+                    TextButton(
+                      onPressed: _busy || _reading || _error != null
+                          ? null
+                          : () => _cancel(device, task),
+                      child: const Text('取消任务'),
+                    ),
+                ],
+              ),
+            ),
+        ],
       ],
     );
   }
@@ -721,7 +833,7 @@ extension _Dashboard on _DeviceSettingsPageState {
     final release = _available;
     final newer =
         release != null && _running != null && release.build > _running!.build;
-    final progress = _progress;
+    final progress = _progress.value;
     final noFeed = _softwareMessage == '暂未发布控制软件版本清单';
     return ConsolePanel(
       padding: EdgeInsets.all(compact ? 18 : 30),
@@ -773,12 +885,23 @@ extension _Dashboard on _DeviceSettingsPageState {
           ),
           const SizedBox(height: 14),
           if (_checking) const LinearProgressIndicator(),
-          if (progress != null) ...[
-            LinearProgressIndicator(value: progress),
-            Text(
-              progress < 1 ? '下载中  ${(progress * 100).floor()}%' : '正在校验安装包',
-            ),
-          ] else if (noFeed)
+          if (progress != null)
+            ValueListenableBuilder<double?>(
+              valueListenable: _progress,
+              builder: (_, raw, _) {
+                final value = raw ?? progress;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    LinearProgressIndicator(value: value),
+                    Text(
+                      value < 1 ? '下载中  ${(value * 100).floor()}%' : '正在校验安装包',
+                    ),
+                  ],
+                );
+              },
+            )
+          else if (noFeed)
             const Text('暂无可用版本信息', style: _caption)
           else if (_softwareMessage != null)
             Text(_softwareMessage!, style: _caption)
@@ -844,7 +967,7 @@ extension _Dashboard on _DeviceSettingsPageState {
           if (!d.canUpgradeBoard)
             _notice('请使用有维护权限的云端账号登录并联网检查')
           else ...[
-            if (_reading) const LinearProgressIndicator(),
+            if (_reading && state == null) const LinearProgressIndicator(),
             _info(
               '当前版本',
               state == null || state.currentVersion.isEmpty
@@ -852,7 +975,11 @@ extension _Dashboard on _DeviceSettingsPageState {
                   : state.currentVersion,
               alignEnd: true,
             ),
-            _info('最近上报', _time(state?.lastSeenAt), alignEnd: true),
+            ValueListenableBuilder<RobotOtaStatus?>(
+              valueListenable: _otaUpdates,
+              builder: (_, live, _) =>
+                  _info('最近上报', _time(live?.lastSeenAt), alignEnd: true),
+            ),
             _info(
               '可用版本',
               state == null

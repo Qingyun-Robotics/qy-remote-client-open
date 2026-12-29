@@ -1,6 +1,8 @@
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
+const activeLinkBackground = Color(0xff115031);
+const onlineLinkColor = Color(0xff60ec9a);
 const consoleTeal = Color(0xff008d7e);
 const consoleAccent = Color(0xff04dec1);
 const consoleBlack = Color(0xff111113);
@@ -197,28 +199,37 @@ class DesktopConnectionMode extends StatelessWidget {
   const DesktopConnectionMode({
     super.key,
     required this.local,
-    required this.onChanged,
+    required this.onPressed,
     this.enabled = true,
     this.compact = false,
     this.phone = false,
     this.monitorOnly = false,
     this.symbolsOnly = false,
+    this.peerVideo = false,
   });
-  final bool local, enabled, compact, phone, monitorOnly, symbolsOnly;
-  final ValueChanged<bool> onChanged;
+  final bool local,
+      enabled,
+      compact,
+      phone,
+      monitorOnly,
+      symbolsOnly,
+      peerVideo;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) => Tooltip(
-    message: monitorOnly
+    message: peerVideo && !local
+        ? '视频 P2P 直连 · 控制走云端'
+        : monitorOnly
         ? (local ? '返回云端监看，不接管' : '返回局域网监看，不接管')
         : local
-        ? '切换到云端'
-        : '切换到局域网',
+        ? '连接模式 · 局域网'
+        : '连接模式 · 云端',
     child: FilledButton(
       key: const Key('desktop-connection-mode'),
       style: FilledButton.styleFrom(
-        backgroundColor: consoleTeal,
-        foregroundColor: Colors.white,
+        backgroundColor: activeLinkBackground,
+        foregroundColor: onlineLinkColor,
         disabledForegroundColor: Colors.white70,
         disabledBackgroundColor: consoleSurface,
         minimumSize: Size(
@@ -227,7 +238,11 @@ class DesktopConnectionMode extends StatelessWidget {
               : compact
               ? 90
               : 112,
-          phone ? 34 : 38,
+          symbolsOnly
+              ? 40
+              : phone
+              ? 34
+              : 38,
         ),
         padding: EdgeInsets.symmetric(
           horizontal: phone
@@ -236,7 +251,9 @@ class DesktopConnectionMode extends StatelessWidget {
               ? 10
               : 14,
         ),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(symbolsOnly ? 8 : 10),
+        ),
         textStyle: TextStyle(
           fontSize: phone
               ? 12
@@ -246,22 +263,215 @@ class DesktopConnectionMode extends StatelessWidget {
           fontWeight: FontWeight.w600,
         ),
       ),
-      onPressed: enabled ? () => onChanged(!local) : null,
+      onPressed: enabled ? onPressed : null,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(
-            local ? Icons.lan_outlined : Icons.cloud_outlined,
-            size: phone ? 16 : 19,
-          ),
+          if (peerVideo && !local && symbolsOnly)
+            const Text(
+              'P2P',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+            )
+          else
+            Icon(
+              local
+                  ? Icons.lan_outlined
+                  : peerVideo
+                  ? Icons.swap_horiz_rounded
+                  : Icons.cloud_outlined,
+              size: phone ? 16 : 19,
+            ),
           if (!symbolsOnly) ...[
             SizedBox(width: phone ? 5 : 7),
-            Text(local ? '局域网' : '云端'),
+            Text(
+              local
+                  ? '局域网'
+                  : peerVideo
+                  ? 'P2P'
+                  : '云端',
+            ),
           ],
           SizedBox(width: phone ? 5 : 8),
-          Icon(Icons.swap_horiz_rounded, size: phone ? 15 : 17),
+          Icon(Icons.expand_more_rounded, size: phone ? 17 : 19),
         ],
       ),
     ),
   );
+}
+
+enum ConnectionChoice { peer, cloud, lan }
+
+/// Shared by the live video overlay and the disconnected device page.
+class ConnectionModePicker extends StatelessWidget {
+  const ConnectionModePicker({
+    super.key,
+    required this.local,
+    required this.onSelect,
+    required this.onClose,
+    this.monitorOnly = false,
+    this.peerAuto,
+    this.videoRoute,
+  });
+
+  final bool local, monitorOnly;
+  final bool? peerAuto;
+  final String? videoRoute;
+  final ValueChanged<ConnectionChoice> onSelect;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final choice = local
+        ? ConnectionChoice.lan
+        : peerAuto == true
+        ? ConnectionChoice.peer
+        : ConnectionChoice.cloud;
+    final actual = switch (videoRoute) {
+      'peerDirect' => 'P2P 直连',
+      'cloudRelay' => '云端',
+      'lanDirect' => '局域网',
+      _ => null,
+    };
+    Widget option(ConnectionChoice mode, String label, IconData icon) {
+      final selected = mode == choice;
+      final enabled = mode != ConnectionChoice.peer || peerAuto != null;
+      return Expanded(
+        child: Semantics(
+          selected: selected,
+          child: FilledButton(
+            key: Key('mode-${mode.name}'),
+            onPressed: !enabled
+                ? null
+                : selected &&
+                      (mode != ConnectionChoice.peer ||
+                          videoRoute == 'peerDirect')
+                ? onClose
+                : () => onSelect(mode),
+            style: FilledButton.styleFrom(
+              backgroundColor: selected ? activeLinkBackground : consoleBorder,
+              foregroundColor: selected ? onlineLinkColor : Colors.white,
+              disabledForegroundColor: Colors.white38,
+              disabledBackgroundColor: consoleBorder,
+              minimumSize: const Size(0, 52),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 20),
+                  const SizedBox(width: 7),
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (selected) ...[
+                    const SizedBox(width: 6),
+                    const Icon(Icons.check_rounded, size: 18),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 444),
+          child: ConsolePanel(
+            key: const Key('mode-picker'),
+            padding: const EdgeInsets.fromLTRB(18, 6, 18, 18),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '连接模式',
+                          style: TextStyle(
+                            fontSize: 17,
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭连接模式',
+                        onPressed: onClose,
+                        color: consoleMuted,
+                        icon: const Icon(Icons.close_rounded, size: 21),
+                      ),
+                    ],
+                  ),
+                  if (monitorOnly)
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        '仅切换监看，不接管设备',
+                        style: TextStyle(color: consoleMuted, fontSize: 14),
+                      ),
+                    ),
+                  if (actual != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        '当前视频 · $actual',
+                        key: const Key('mode-actual'),
+                        style: const TextStyle(
+                          color: onlineLinkColor,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      option(
+                        ConnectionChoice.peer,
+                        'P2P',
+                        Icons.swap_horiz_rounded,
+                      ),
+                      const SizedBox(width: 8),
+                      option(
+                        ConnectionChoice.cloud,
+                        '云端',
+                        Icons.cloud_outlined,
+                      ),
+                      const SizedBox(width: 8),
+                      option(ConnectionChoice.lan, '局域网', Icons.lan_outlined),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    peerAuto == null
+                        ? '该设备暂不支持 P2P'
+                        : local
+                        ? '当前优先使用局域网'
+                        : peerAuto!
+                        ? '自动优先 P2P，直连不可用时使用云端'
+                        : '已固定云端，选择 P2P 恢复自动切换',
+                    style: const TextStyle(color: consoleMuted, fontSize: 14),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

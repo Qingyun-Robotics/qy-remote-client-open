@@ -54,6 +54,11 @@ class RobotNetwork {
   const RobotNetwork(
     this.network, {
     this.cellularGeneration,
+    this.cellularRsrpDbm,
+    this.preferredNetwork,
+    this.wifiOnline,
+    this.cellularOnline,
+    this.wifiConnected = false,
     this.activeIpv4,
     required this.wifi,
     required this.cellular,
@@ -61,6 +66,27 @@ class RobotNetwork {
   });
   final String network;
   final String? cellularGeneration;
+  final int? cellularRsrpDbm;
+  final String? preferredNetwork;
+  final bool? wifiOnline, cellularOnline;
+  final bool wifiConnected;
+  bool get dual => preferredNetwork != null;
+  bool get preferWifi => dual ? preferredNetwork == 'wifi' : wifi;
+  bool get canChange => dual
+      ? (preferWifi ? cellularOnline : wifiOnline) == true
+      : (!wifi || cellular);
+  String get cellName =>
+      cellularGeneration == '5G' || cellularGeneration == '4G'
+      ? cellularGeneration!
+      : '蜂窝';
+  String get preferredName => preferWifi ? 'Wi-Fi' : cellName;
+  String linkState(bool wireless) {
+    final online = wireless ? wifiOnline : cellularOnline;
+    if (online == null) return '检测中';
+    if (!online) return wireless && wifiConnected ? '仅局域网' : '未连通';
+    return (wireless ? 'wifi' : 'cellular') == network ? '在线 · 主网络' : '在线 · 备用';
+  }
+
   final String? activeIpv4;
   String get displayNetwork => switch (network) {
     'cellular' when cellularGeneration == '5G' => '5g',
@@ -76,6 +102,18 @@ class RobotNetwork {
   factory RobotNetwork._from(Map m) => RobotNetwork(
     m['network'] as String? ?? 'unknown',
     cellularGeneration: m['cellularGeneration'] as String?,
+    cellularRsrpDbm: switch (m['cellularRsrpDbm']) {
+      final int dbm when dbm >= -156 && dbm <= -31 => dbm,
+      _ => null,
+    },
+    preferredNetwork:
+        m['dualNetwork'] == true &&
+            const ['wifi', 'cellular'].contains(m['preferredNetwork'])
+        ? m['preferredNetwork'] as String
+        : null,
+    wifiOnline: m['wifiOnline'] as bool?,
+    cellularOnline: m['cellularOnline'] as bool?,
+    wifiConnected: m['wifiConnected'] == true,
     activeIpv4: m['activeIpv4'] as String?,
     wifi: m['wifi'] == true,
     cellular: m['cellular'] == true,
@@ -83,7 +121,30 @@ class RobotNetwork {
   );
 }
 
+typedef BoardAddresses = ({
+  String? wifi,
+  String? cellular,
+  String? generation,
+  Map<String, List<String>> wired,
+});
+
 extension BoardTools on RobotSdk {
+  Future<BoardAddresses> boardAddresses(String sn) async {
+    final value = await _feature('deviceNetworkInfo', {'sn': sn});
+    if (value is! Map) throw const RobotException('未获取到上装地址');
+    return (
+      wired: {
+        if (value['wiredIpv4'] case final Map ports)
+          for (final key in ports.keys.whereType<String>().toList()..sort())
+            if (ports[key] case final List ips)
+              key: ips.whereType<String>().toList(),
+      },
+      wifi: value['wifiIpv4'] as String?,
+      cellular: value['cellularIpv4'] as String?,
+      generation: value['cellularGeneration'] as String?,
+    );
+  }
+
   static final _sampleLights = Expando<RobotLights>();
   static final _sampleNetwork = Expando<RobotNetwork>();
   Future<void> cancelProvisioning() async {
@@ -100,6 +161,7 @@ extension BoardTools on RobotSdk {
   }
 
   void _resetBoardDemo() {
+    _demoSpeaker = 1;
     _sampleLights[this] = null;
     _sampleNetwork[this] = null;
   }

@@ -1,6 +1,6 @@
 # D1 Android SDK 1.3.0 Flutter 接口指南
 
-本文配套 Android 开源示例 2.2.0（126）与具安1号上装 0.1.23。接入已有工程时，按[二次开发指南](二次开发.md)注册 Android 插件，使用同一版本的 AAR、[robot.dart](../lib/src/robot.dart) 和它引用的 `branding.dart` 以及五个 part 文件。最低 Android API 24，支持 `arm64-v8a` 和 `x86_64`。每个 Flutter 引擎注册一次插件，登录、设备列表、监看和控制页共用一个 `RobotSdk` 实例。
+本文配套 Android 开源示例 2.2.0（191）与具安1号上装 0.1.37。接入已有工程时，按[二次开发指南](二次开发.md)注册 Android 插件，使用同一版本的 AAR、[robot.dart](../lib/src/robot.dart) 和它引用的 `branding.dart` 以及五个 part 文件。最低 Android API 24，支持 `arm64-v8a` 和 `x86_64`。每个 Flutter 引擎注册一次插件，登录、设备列表、监看和控制页共用一个 `RobotSdk` 实例。
 
 ## 从登录到设备列表
 
@@ -108,11 +108,11 @@ Future<List<RobotDevice>> signIn(String account, String password) async {
 
 | 调用 | 交互要求 |
 | --- | --- |
-| `move(axes)` | 传入 4 个范围在 -1 至 1 的有限 `double`，依次为平移、前后、转向、保留位。正向依次为右移、前进、右转，保留位填 0。示例中左杆负责前后与平移，右杆负责转向。控制台 126 版的实体和虚拟摇杆每 20 毫秒取最新值，前一条仍在发送时跳过本轮，松手立即请求停止。 |
+| `move(axes)` | 传入 4 个范围在 -1 至 1 的有限 `double`，依次为平移、前后、转向、保留位。正向依次为右移、前进、右转，保留位填 0。示例中左杆负责前后与平移，右杆负责转向。控制台 191 版的实体和虚拟摇杆按机型取最新值，越疆 X1-W 为 30 毫秒，其余为 20 毫秒，前一条仍在发送时跳过本轮，松手立即请求停止。 |
 | `stop()` | 双杆回中、松开最后一个摇杆、滑出方向按钮、触摸取消、失焦、旋转、离页、画面或状态失效时立即停止续发并停车。虚拟摇杆滑出圆盘仍跟踪原触点。双杆正常松开一侧时，立即将该侧分量清零。 |
 | `emergency()` | 急停按钮应始终可触达。立即清空触点、锁定输入并发起急停，不能等待面板操作结束。失败或结果未知时仍保持锁定，核实现场状态后退出并手动重新进入。 |
 | `mic(true)`、`mic(false)` | 需当前会话获得对讲授权，首次授权手机录音后需重新按下。按住开启原声对讲，松开或中断立即关闭。开启请求尚未完成时也要关闭，并在迟到的成功结果返回后再次核对触点。 |
-| `action(name, [value])` | 发送单项操作，除文本和增益外省略第二个参数。返回成功后仍需核对实际设备状态。 |
+| `action(name, [value])` | 发送单项操作，除需要参数的操作外省略第二个参数。返回成功后仍需核对实际设备状态。 |
 
 机身动作同样要求 `ready`、`video`、`dog` 均为真，按实时 `chassis.allows(name)` 筛选 `stand`（站立）、`lowSpeed`（低速）、`move`（移动模式）、`stay`（原地模式，Go2 为平衡站立）、`lie`（趴下）。`action('move')` 只切换模式，连续运动由 `move(axes)` 处理。麦克风和扬声器增益使用 `micGain`、`speakerGain`，第二个参数传 0 至 10 的数字字符串。
 
@@ -134,16 +134,20 @@ Future<List<RobotDevice>> signIn(String account, String password) async {
 | --- | --- |
 | `cameraInfo()` | 返回 `CameraSettings`。`s.cameras` 列出镜头编号 `number`、模式 `mode`、方向 `direction`、目标画质 `target` 和可空的实际协商参数 `negotiated`。 |
 | `cameraLayout(s, directions)` | 按编号从 1 开始排列，方向取自 `CameraSettings.directions` 的键，数量与镜头数一致，且不重复。 |
-| `cameraQuality(s, number, target)` | 仅当 `s.quality` 为真。传入 `CameraQuality(resolution, fps, kbps)` 或用 `null` 恢复自动。选项取自 `CameraQuality.resolutions`、`frameRates`、`bitrates`。 |
+| `cameraQuality(s, number, target)` | 仅当 `s.quality` 为真。传入 `CameraQuality(resolution, fps, kbps)` 或用 `null` 恢复自动。按方向调用 CameraQuality.resolutionsFor(direction)、ratesFor(direction) 和 bitratesFor(direction)。前后摄支持 720p 或 1080p，10、15 或 30 帧/秒，400 至 1600 Kbps。左右摄另支持 480p 和 60 帧/秒，码率最高 4000 Kbps。以实际协商结果为准。 |
 | `cameraSides(s, left: left, right: right)` | 仅当 `s.sides` 非空。设置左右侧摄是否推流，使用 `s.streaming(direction)` 检查开关。 |
 | `cameraFocus(s, number)` | 仅当 `s.focus` 为真。指定已开启镜头优先获得较高码率，编号 0 取消。仅当前控制会话生效。 |
-| `cameraProfile(target)` | 旧单路设备使用，要求当前模式为 `single`。使用 `CameraQuality.singleResolutions`、`frameRates`、`singleBitrates`，1080p 仅支持 30 帧/秒，码率 0 表示自动。此方法只确认设置回执。 |
+| `cameraProfile(target)` | 旧单路设备使用，要求当前模式为 `single`。使用 `CameraQuality.singleResolutions`、`singleFrameRates`、`singleBitrates`，1080p 仅支持 30 帧/秒，码率 0 表示自动。此方法只确认设置回执。 |
 
 ## 灯光和网络切换
 
 - `lightStatus()` 和 `setLight(name)` 返回 `RobotLights`，包含近光 `near`、远光 `far` 和警灯 `warn`。可用上文的灯控名称，另支持 `allOff` 全关。读取失败时显示未知，避免凭点击结果推断当前灯态。
 - `networkStatus()` 返回 `RobotNetwork`。`activeIpv4` 为上装当前 IPv4 地址，未上报时为 `null`。换网后重新查询，避免复用旧地址。`network` 和 `label` 表示当前链路，`wifi` 表示 Wi-Fi 开关，`cellular` 表示蜂窝链路是否就绪，`ready` 表示控制端是否具备切换条件。
-- 当 `ready` 为真时，先提示切换可能中断控制，再按用户选择调用 `switchNetwork(wifi: enabled, confirmed: true)`。关闭 Wi-Fi 前还需确认 `cellular == true`。成功时使用返回的网络状态，连接中断时停止输入并重新检查。旧版服务可能不接受切换授权，请保留原连接，勿自动重试。首次填写 Wi-Fi 信息使用设备列表的 `provisionWifi`。
+- 当 `ready` 为真时，先提示切换可能中断控制，再按用户选择调用 `switchNetwork(wifi: enabled, confirmed: true)`。支持双网的上装只切换首选链路，旧上装关闭 Wi-Fi 前还需确认 `cellular == true`。成功时使用返回的网络状态，连接中断时停止输入并重新检查。旧版服务可能不接受切换授权，请保留原连接，勿自动重试。首次填写 Wi-Fi 信息使用设备列表的 `provisionWifi`。
+
+## 机器人音量
+
+在已授权的静止控制会话中，用 `robotVolumePercent()` 读取机器人扬声器音量，调用 `setRobotVolumePercent(value)` 提交 0 至 100 的整数，再以设备回读值刷新界面。现场监听音量由本机按键调节。读不到音量时保留未确认提示。
 
 ## 音频库、快捷语和文字播报
 
@@ -173,3 +177,9 @@ Future<List<RobotDevice>> signIn(String account, String password) async {
 离线模式可用虚构账号演练登录、设备管理、监看布局、单摄与多摄界面、控制交互、灯光、网络、音频库和升级进度。示例启动时仍会检查 Android SDK 版本。设备和任务为模拟数据，画面为示意图，上传只新增模拟条目，配网不会扫描蓝牙或收集密码。快捷语和设备顺序可保留在本机。演示改名不会写入云端。
 
 离线模式无法验证实机权限、指令执行、音视频质量、音色服务、蓝牙连接、升级结果或断线停车。部分模拟方法会直接返回成功。上线前请在授权测试设备上逐项验收，尤其检查摇杆滑出后持续控制、松手停车、失焦、切后台、断流、急停和手动重新进入。
+
+## 191 的接口变化
+
+云端账号登录后可调用 `await robot.changePassword(currentPassword, newPassword)`。仅在用户明确提交后调用，成功后按页面提示重新登录。不要把输入内容写入日志。离线演示不执行改密。
+
+`supportsGpsMap`、`supportsDeviceLogs` 由宿主声明。随附 Android AAR 返回 false，示例不采集现场位置，也不提供本机日志上传。连接方式与已启用的功能以宿主实际回报为准。

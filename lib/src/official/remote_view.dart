@@ -5,14 +5,17 @@ const _teal = ControlWorkspace.accent;
 const _danger = Color(0xffc43838);
 
 enum _OverlayPanel {
+  obstacle,
   speed,
   layout,
   camera,
   lights,
   volume,
+  joysticks,
   speech,
   status,
   network,
+  connection,
   keys,
 }
 
@@ -42,30 +45,17 @@ extension _RemoteView on _ControlPageState {
           shortcut: _overlay == null ? _shortcut('Esc') : null,
           onTap: _leaving ? null : _leave,
         ),
-        if (!compact)
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 110),
-            child: Tooltip(
-              message: widget.device.sn,
-              child: Text(
-                widget.device.displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: _ink,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ),
+        if (!compact) _controlDeviceText(fontSize: 14, color: _ink),
         _Button(text: status, selected: _bodyReady),
         if (power is num)
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: Text(
               '${power.toStringAsFixed(0)}%',
-              style: const TextStyle(color: _ink, fontWeight: FontWeight.w600),
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
       ]),
@@ -136,7 +126,11 @@ extension _RemoteView on _ControlPageState {
     );
   }
 
-  Widget _telemetry(String message, {bool warning = false}) => IgnorePointer(
+  Widget _telemetry(
+    String message, {
+    bool warning = false,
+    bool metric = false,
+  }) => IgnorePointer(
     child: ControlGlass(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
@@ -145,7 +139,11 @@ extension _RemoteView on _ControlPageState {
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            color: warning ? _danger : _ink,
+            color: warning
+                ? _danger
+                : metric
+                ? Colors.white
+                : _ink,
             fontSize: 12,
             fontWeight: FontWeight.w600,
           ),
@@ -171,6 +169,7 @@ extension _RemoteView on _ControlPageState {
     if (!_streamLive) return '等待视频';
     return switch (_status['videoRoute']) {
       'cloudRelay' => '视频 · 云端转发',
+      'peerDirect' => '视频 · P2P 直连',
       'lanDirect' => '视频 · 局域网直连',
       _ => '视频路径待确认',
     };
@@ -193,6 +192,8 @@ extension _RemoteView on _ControlPageState {
     final narrow = width < 690 * scale;
     final compact = width < 495 * scale;
     final temp = _status['temp'];
+    final x1 = (_liveChassis ?? widget.device.chassis)?.isX1 == true;
+    final reading = X1Reading.read(_liveChassis, _status['x1Sample']);
     final chassis = _liveChassis == null ? '' : '${_liveChassis!.label} · ';
     final details = _overlay == _OverlayPanel.status;
     final message = _hint;
@@ -296,8 +297,18 @@ extension _RemoteView on _ControlPageState {
                         ? message
                         : details
                         ? '$status · ${_video ? '视频就绪' : '等待视频'} · ${_bodyReady ? '机身就绪' : '机身未就绪'}'
+                        : x1
+                        ? [
+                            _liveChassis?.label ?? widget.device.chassis!.label,
+                            if (reading != null && !reading.live)
+                              '机身电量 ${reading.powerText}',
+                          ].join(' · ')
                         : '${chassis}温度  ${temp is num && temp.isFinite ? temp.toStringAsFixed(2) : '--'} °C${compact && widget.robot.demo ? '  ·  离线演示' : ''}',
                     warning: warning,
+                    metric:
+                        message.isEmpty &&
+                        !details &&
+                        (!x1 || (reading != null && !reading.live)),
                   ),
                 ),
               ),
@@ -408,7 +419,6 @@ extension _RemoteView on _ControlPageState {
   ];
 
   Widget _toolbar(double width) {
-    final epoch = _videoEpoch;
     final cameraState = _status['cameras'] as Map?;
     final split = cameraState?['split'] == true;
     final compact =
@@ -420,54 +430,31 @@ extension _RemoteView on _ControlPageState {
       case _OverlayPanel.lights:
         controls.addAll(_lightControls(enabled));
       case _OverlayPanel.volume:
-        final sliderWidth = (width * .33).clamp(
-          widget.robot.isDesktop ? 248.0 : 176.0,
-          280.0,
-        );
-        for (final (name, label, decrease, increase) in const [
-          ('micGain', '麦克风', '←', '→'),
-          ('speakerGain', '扬声器', '↓', '↑'),
-        ]) {
-          controls.add(
-            SizedBox(
-              width: sliderWidth,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                child: RobotGainSlider(
-                  key: ValueKey(name),
-                  label: label,
-                  shortcuts: widget.robot.isDesktop
-                      ? _actions([
-                          KeyHint(decrease),
-                          const SizedBox(width: 3),
-                          KeyHint(increase),
-                        ])
-                      : null,
-                  confirmed: _gains[name],
-                  onApply: enabled && _overlay == _OverlayPanel.volume
-                      ? (v) {
-                          if (_overlay == _OverlayPanel.volume) {
-                            _action(
-                              epoch,
-                              name,
-                              '$label增益',
-                              v.toStringAsFixed(1),
-                            );
-                          }
-                        }
-                      : null,
-                ),
+        controls.add(
+          SizedBox(
+            width: math.min(width, 320.0),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: RobotGainSlider(
+                key: const ValueKey('speakerGain'),
+                label: '机器人音量',
+                confirmed: _speakerGain,
+                status: _gainMessage ?? (_gainLoading ? '读取中' : null),
+                onApply: enabled && _speakerGain != null ? _applyGain : null,
               ),
             ),
-          );
-        }
+          ),
+        );
+      case _OverlayPanel.obstacle:
       case _OverlayPanel.speed:
       case _OverlayPanel.layout:
+      case _OverlayPanel.joysticks:
       case _OverlayPanel.keys:
       case _OverlayPanel.camera:
       case _OverlayPanel.speech:
       case _OverlayPanel.status:
       case _OverlayPanel.network:
+      case _OverlayPanel.connection:
       case null:
         controls.addAll([
           if (widget.robot.isDesktop)
@@ -566,17 +553,15 @@ extension _RemoteView on _ControlPageState {
         size.height < 460) {
       return const [];
     }
-    return side == 0
-        ? const [
-            (Alignment.topCenter, KeyHint('W')),
-            (Alignment.bottomCenter, KeyHint('S')),
-            (Alignment.centerLeft, KeyHint('A')),
-            (Alignment.centerRight, KeyHint('D')),
-          ]
-        : const [
-            (Alignment.centerLeft, KeyHint('Q')),
-            (Alignment.centerRight, KeyHint('E')),
-          ];
+    final yaw = side == 1;
+    return [
+      if (side == 0) ...const [
+        (Alignment.topCenter, KeyHint('W')),
+        (Alignment.bottomCenter, KeyHint('S')),
+      ],
+      (Alignment.centerLeft, KeyHint(yaw ? 'Q' : 'A')),
+      (Alignment.centerRight, KeyHint(yaw ? 'E' : 'D')),
+    ];
   }
 
   Widget _workArea(double margin, Size size) {
@@ -602,34 +587,35 @@ extension _RemoteView on _ControlPageState {
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  for (final side in [0, 1])
-                    Align(
-                      alignment: side == 0
-                          ? Alignment.bottomLeft
-                          : Alignment.bottomRight,
-                      child: SizedBox(
-                        width: box.maxWidth * .35,
-                        height: math.min(maxHeight, box.maxHeight * .65),
-                        child: IgnorePointer(
-                          ignoring: !active,
-                          child: Opacity(
-                            opacity: active ? 1 : .44,
-                            child: FloatingJoystick(
-                              key: ValueKey(side),
-                              pointer: _hands[side],
-                              value: _positions[side],
-                              label: _stickLabel(side),
-                              horizontalOnly: side == 1,
-                              shortcuts: _stickShortcuts(side, size),
-                              onChanged: (id, value, start) =>
-                                  _stickChange(side, id, value, start),
-                              onEnd: (id, cancelled) =>
-                                  _stickEnd(side, id, cancelled),
+                  if (showVirtualJoysticks)
+                    for (final side in [0, 1])
+                      Align(
+                        alignment: side == 0
+                            ? Alignment.bottomLeft
+                            : Alignment.bottomRight,
+                        child: SizedBox(
+                          width: box.maxWidth * .35,
+                          height: math.min(maxHeight, box.maxHeight * .65),
+                          child: IgnorePointer(
+                            ignoring: !active,
+                            child: Opacity(
+                              opacity: active ? 1 : .44,
+                              child: FloatingJoystick(
+                                key: ValueKey(side),
+                                pointer: _hands[side],
+                                value: _positions[side],
+                                label: _stickLabel(side),
+                                horizontalOnly: side == 1,
+                                shortcuts: _stickShortcuts(side, size),
+                                onChanged: (id, value, start) =>
+                                    _stickChange(side, id, value, start),
+                                onEnd: (id, cancelled) =>
+                                    _stickEnd(side, id, cancelled),
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
                 ],
               );
             },
@@ -780,7 +766,7 @@ extension _RemoteView on _ControlPageState {
         enabled &&
         link != null &&
         link.ready &&
-        (!link.wifi || link.cellular);
+        link.canChange;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -816,7 +802,9 @@ extension _RemoteView on _ControlPageState {
           const SizedBox(height: 10),
           if (link != null)
             Text(
-              'Wi-Fi ${link.wifi ? "已开启" : "已关闭"}　·　蜂窝网络${link.cellular ? "就绪" : "未就绪"}',
+              link.dual
+                  ? 'Wi-Fi ${link.linkState(true)}　·　${link.cellName} ${link.linkState(false)}'
+                  : 'Wi-Fi ${link.wifi ? "已开启" : "已关闭"}　·　蜂窝网络${link.cellular ? "就绪" : "未就绪"}',
             ),
           const SizedBox(height: 12),
           if (_confirmNetwork)
@@ -842,7 +830,7 @@ extension _RemoteView on _ControlPageState {
                 _Button(
                   text: _confirmNetwork
                       ? '确认切换'
-                      : link.wifi
+                      : link.preferWifi
                       ? '切换到蜂窝网络'
                       : '切换到 Wi-Fi',
                   selected: _confirmNetwork,

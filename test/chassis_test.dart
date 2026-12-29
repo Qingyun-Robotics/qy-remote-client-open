@@ -31,6 +31,73 @@ class _ChannelRobot extends RobotSdk {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('163 产品跟随机身 SN，板号、别名、缺失编号与协议不是品牌依据', () {
+    RobotDevice connected(String host, String serial, {String model = 'XG'}) =>
+        RobotDevice(
+          sn: host,
+          name: '智身',
+          online: true,
+          dog: true,
+          capabilities: {
+            'control': true,
+            'chassis': {
+              'driver': 'genisom_sdk',
+              'generation': 'current',
+              'hardwareSn': serial,
+              'model': model,
+              'state': 'ready',
+              'actions': ['joystick', 'stop', 'stand'],
+            },
+          },
+        );
+    final agi = connected('01A015DEMO00001', '02A015DEMO00001');
+    final zs = connected(agi.sn, '01A015DEMO00002');
+    expect(agi.chassisLabel, '智元 D1');
+    expect(agi.dogSummary, '智元 D1 在线');
+    expect(zs.chassisLabel, '智身 ZSL-1');
+    expect(agi.sameAttachment(zs), isFalse);
+    expect(connected('other', agi.chassis!.hardwareSn).dogModel, agi.dogModel);
+    for (final sn in [
+      '',
+      '02A015',
+      '02A0151234567890',
+      '02A015invalid!!',
+      '03A015DEMO00001',
+    ]) {
+      final d = connected(agi.sn, sn);
+      expect(d.dogModel, '智元/智身 XG');
+      expect(d.canTakeControl, isTrue);
+      expect(d.chassis!.allows('stand'), isTrue);
+      expect(d.chassis!.allows('lie'), isFalse);
+    }
+    for (final model in ['XGW', 'XGWHSPD']) {
+      expect(
+        connected('b', agi.chassis!.hardwareSn, model: model).dogModel,
+        '智元/智身 $model',
+      );
+    }
+    final unknown = connected('a', '03A015DEMO00001');
+    final key = unknown.chassis!.bodyIdentity!.key;
+    final products = {key: BodyProduct.d1};
+    final named = unknown.withAlias('a', products: products);
+    expect(named.dogModel, '智元 D1');
+    expect(named.sameConsole(unknown), isTrue);
+    expect(named.capabilities, same(unknown.capabilities));
+    expect(named.chassis!.model, 'XG');
+    expect(named.withAlias('b', products: {}).dogModel, '智元/智身 XG');
+    expect(zs.withAlias('a', products: products).dogModel, '智身 ZSL-1');
+    expect(
+      RobotChassis.read(
+        zs.capabilities,
+        preference: named.bodyPreference,
+      )!.label,
+      '智身 ZSL-1',
+    );
+    expect(
+      connected('a', agi.chassis!.hardwareSn, model: 'invalid').canTakeControl,
+      isFalse,
+    );
+  });
   test('Go2 待接管时沿用上装关联，机身在线不代表拥有控制权', () async {
     final standby = _device({
       ..._go2,
@@ -87,12 +154,12 @@ void main() {
 
   test('监看与设备资料共用具体型号，离线、旧机型和注册信息不能替代当前反馈', () {
     for (final (driver, model, variant, name) in [
-      ('genisom_sdk', 'XG', '', '智身 XG 在线'),
-      ('genisom_sdk', 'XGW', '', '智身 XGW 在线'),
-      ('genisom_sdk', 'XGWHSPD', '', '智身 XGWHSPD 在线'),
+      ('genisom_sdk', 'XG', '', '智元/智身 XG 在线'),
+      ('genisom_sdk', 'XGW', '', '智元/智身 XGW 在线'),
+      ('genisom_sdk', 'XGWHSPD', '', '智元/智身 XGWHSPD 在线'),
       ('unitree_go2', 'Go2', '', '宇树 Go2 在线'),
-      ('dobot_x1', 'miniQuad', 'legged', 'X1 点足 在线'),
-      ('dobot_x1', 'miniQuadW', 'wheeled', 'X1 轮足 在线'),
+      ('dobot_x1', 'miniQuad', 'legged', 'X1 点足 在线 · 只读'),
+      ('dobot_x1', 'miniQuadW', 'wheeled', 'X1 轮足 在线 · 只读'),
     ]) {
       RobotDevice sample({
         bool online = true,
@@ -166,9 +233,9 @@ void main() {
     expect(older.sameAttachment(legacy), isFalse);
     expect(legacy.sameAttachment(older), isFalse);
     for (final (driver, model, variant, label) in [
-      ('genisom_sdk', 'XG', '', '智身 XG'),
-      ('genisom_sdk', 'XGW', '', '智身 XGW'),
-      ('genisom_sdk', 'XGWHSPD', '', '智身 XGWHSPD'),
+      ('genisom_sdk', 'XG', '', '智元/智身 XG'),
+      ('genisom_sdk', 'XGW', '', '智元/智身 XGW'),
+      ('genisom_sdk', 'XGWHSPD', '', '智元/智身 XGWHSPD'),
       ('dobot_x1', 'miniQuad', 'legged', 'X1 点足'),
       ('dobot_x1', 'miniQuadW', 'wheeled', 'X1 轮足'),
       ('unitree_go2', 'Go2', '', '宇树 Go2'),
@@ -179,7 +246,8 @@ void main() {
         'variant': variant,
         'generation': '1',
         'state': 'ready',
-        'actions': ['joystick', 'lie'],
+        if (driver == 'dobot_x1') 'transport': 'http',
+        'actions': ['joystick', 'lie', 'stop', 'emergency'],
       }).withAlias('别名');
       expect(d.model, 'D1');
       expect(d.boardModelLabel, '具安1号');
@@ -187,6 +255,79 @@ void main() {
       expect(d.supportsControl, isTrue);
       expect(d.chassis!.allows('joystick'), isTrue);
       expect(d.chassis!.allows('stand'), isFalse);
+    }
+  });
+
+  test('X1 在线与动作授权独立，只读、空能力、缺少停车、非法协议和锁机均不可接管', () {
+    for (final (model, variant) in [
+      ('miniQuad', 'legged'),
+      ('miniQuadW', 'wheeled'),
+    ]) {
+      final base = {
+        'driver': 'dobot_x1',
+        'model': model,
+        'variant': variant,
+        'generation': 'x1',
+        'transport': 'http',
+        'state': 'ready',
+        'readOnly': false,
+        'actions': [
+          'joystick',
+          'stop',
+          'emergency',
+          'stand',
+          'lie',
+          'move',
+          'lowSpeed',
+          'stay',
+          'dance',
+        ],
+      };
+      RobotDevice device(Map overrides) => RobotDevice(
+        sn: _sn,
+        name: model,
+        online: true,
+        dog: true,
+        capabilities: {
+          'control': true,
+          'chassis': {...base, ...overrides},
+        },
+      );
+      final valid = device({});
+      expect(valid.canTakeControl, isTrue);
+      expect(valid.chassis!.actions, {
+        'joystick',
+        'stop',
+        'emergency',
+        'stand',
+        'lie',
+        'move',
+        'lowSpeed',
+      });
+      for (final change in [
+        {'readOnly': true},
+        {'locked': true},
+        {'occupied': true},
+        {'actions': []},
+        {'transport': 'grpc'},
+        {'readOnly': 'false'},
+        {
+          'actions': ['stand'],
+        },
+        {
+          'actions': ['joystick', 'emergency'],
+        },
+        {
+          'actions': ['joystick', 'stop'],
+        },
+      ]) {
+        final d = device(change);
+        expect(d.canOpenConsole, isFalse, reason: '$change');
+        expect(d.bodyOnline, isTrue);
+        expect(d.dogSummary, contains('只读'));
+        expect(d.chassis!.allows('stand'), isFalse);
+        expect(d.supportsMaintenance, isTrue);
+      }
     }
   });
 

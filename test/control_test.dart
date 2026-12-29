@@ -4,6 +4,7 @@ import 'package:d1_partner/src/control.dart';
 import 'package:d1_partner/src/robot.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // 仅使用离线演示。记录的是公开 SDK 调用，不需要联网或启动机器人。
 class _Robot extends RobotSdk {
@@ -87,6 +88,7 @@ class _Robot extends RobotSdk {
   Future<void> action(String name, [String value = '']) async {
     events.add('$name:$value');
     if (actionResult != null) await actionResult!.future;
+    await super.action(name, value);
   }
 
   @override
@@ -149,6 +151,19 @@ Future<TestGesture> _press(WidgetTester t, String label) =>
     t.startGesture(t.getCenter(find.byKey(ValueKey('hold-$label'))));
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  for (final compact in [false, true]) {
+    testWidgets('控制页左上角使用设备名称 compact=$compact', (t) async {
+      await _open(t, compact: compact, size: const Size(920, 540));
+      final label = t.widget<Text>(
+        find.byKey(const Key('control-device-label')),
+      );
+      expect(label.data, '巡检一号');
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('按住方向持续更新，滑出和取消触点后停止', (t) async {
     final r = await _open(t);
     final press = await _press(t, '前进');
@@ -695,19 +710,38 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('音量滑动只在松手时提交，初始显示未确认', (t) async {
+  testWidgets('机器人音量百分比经过协议往返不丢失且不可越界', (t) async {
+    final r = await _open(t, compact: false, size: landscape);
+    for (var value = 0; value <= 100; value++) {
+      await r.setRobotVolumePercent(value);
+      expect(await r.robotVolumePercent(), value);
+      expect(r.events.last, 'speakerGain:' + (value / 10).toStringAsFixed(1));
+    }
+    expect(() => r.setRobotVolumePercent(-1), throwsRangeError);
+    expect(() => r.setRobotVolumePercent(101), throwsRangeError);
+    expect(r.events.length, 101);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('音量初始读取上装，松手提交后重新核对', (t) async {
     final r = await _open(t, compact: false, size: landscape);
     await t.tap(find.byTooltip('音量'));
     await t.pumpAndSettle();
-    expect(find.text('板端未确认'), findsNWidgets(2));
+    expect(find.text('机器人音量'), findsOneWidget);
+    expect(find.byType(Slider), findsOneWidget);
+    expect(find.text('当前 10%'), findsOneWidget);
+    expect(t.widget<Slider>(find.byType(Slider)).max, 100);
+    expect(t.widget<Slider>(find.byType(Slider)).value, 10);
     final g = await t.startGesture(t.getCenter(find.byType(Slider).first));
     await g.moveBy(const Offset(20, 0));
     await t.pump();
     expect(r.events, isEmpty);
     await g.up();
     await t.pumpAndSettle();
-    expect(r.events.single, startsWith('micGain:'));
-    expect(find.textContaining('上次设置'), findsOneWidget);
+    expect(r.events.single, startsWith('speakerGain:'));
+    final percent = (double.parse(r.events.single.split(':').last) * 10)
+        .round();
+    expect(find.text('当前 $percent%'), findsOneWidget);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1065,27 +1099,36 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('X1 点足在站立和移动之间提供趴下，撤销动作能力后隐藏', (t) async {
+  testWidgets('X1 点足按能力显示站立、趴下与移动模式，忽略 stay 并在撤销后隐藏趴下', (t) async {
     const x1 = {
       'driver': 'dobot_x1',
       'model': 'miniQuad',
       'variant': 'legged',
       'generation': 'l1',
+      'transport': 'http',
       'state': 'ready',
-      'actions': ['joystick', 'stand', 'move', 'stay', 'lie'],
+      'actions': [
+        'joystick',
+        'stand',
+        'move',
+        'stay',
+        'lie',
+        'stop',
+        'emergency',
+      ],
     };
     final r = await _open(t, compact: false, size: landscape, chassis: x1);
-    expectPostureRow(t, ['站立', '趴下', '移动']);
+    expectPostureRow(t, ['站立', '趴下', '移动模式']);
     await t.tap(find.text('趴下'));
     await t.pumpAndSettle();
     expect(r.events, ['lie:']);
     r.chassis = {
       ...x1,
-      'actions': ['joystick', 'stand', 'move', 'stay'],
+      'actions': ['joystick', 'stand', 'move', 'stay', 'stop', 'emergency'],
     };
     await t.pump(const Duration(milliseconds: 410));
     expect(find.text('趴下'), findsNothing);
-    expectPostureRow(t, ['站立', '移动']);
+    expectPostureRow(t, ['站立', '移动模式']);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1128,14 +1171,15 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('X1 轮足按实时能力显示单独移动入口，摇杆权限收回时独立禁用', (t) async {
+  testWidgets('X1 轮足按实时能力显示单独移动入口，摇杆权限收回后停车并锁定', (t) async {
     const x1 = {
       'driver': 'dobot_x1',
       'model': 'miniQuadW',
       'variant': 'wheeled',
       'generation': 'w1',
+      'transport': 'http',
       'state': 'ready',
-      'actions': ['joystick', 'move', 'lie'],
+      'actions': ['joystick', 'move', 'lie', 'stop', 'emergency'],
     };
     final r = await _open(t, compact: false, size: landscape, chassis: x1);
     expect(find.text('站立'), findsNothing);
@@ -1156,9 +1200,8 @@ void main() {
     expect(r.events.last, 'stop');
     expect(left.hitTestable(), findsNothing);
     expect(find.text('移动模式'), findsNothing);
-    await t.tap(find.text('趴下'));
-    await t.pumpAndSettle();
-    expect(r.events.last, 'lie:');
+    expect(find.text('趴下'), findsNothing);
+    expect(find.textContaining('只读'), findsOneWidget);
     await t.pumpWidget(const SizedBox.shrink());
   });
 

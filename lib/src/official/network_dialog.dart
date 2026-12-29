@@ -7,6 +7,7 @@ extension _NetworkDialog on _ControlPageState {
     final compact = size.height < 360;
     final link = _network;
     final loading = _networkPending && link == null;
+    final dual = link?.dual == true;
     final ip = _localRoute
         ? _status['activeIpv4'] as String?
         : link?.activeIpv4;
@@ -38,7 +39,9 @@ extension _NetworkDialog on _ControlPageState {
         widget.robot.networkAdmin &&
         link != null &&
         link.ready &&
-        (!link.wifi || link.cellular);
+        !_networkStale &&
+        !_networkPending &&
+        link.canChange;
     final canClose = !_working && !_panelBusy;
     void close() => _openOverlay(null);
     final message = switch (link) {
@@ -46,7 +49,20 @@ extension _NetworkDialog on _ControlPageState {
       _ when _working => '正在切换网络，视频可能短暂中断…',
       _ when loading => '正在读取上装网络…',
       null => _networkNote ?? '未获取到网络状态，请刷新重试。',
+      _ when _networkStale => _networkNote ?? '正在重新确认网络',
       _ when !widget.robot.networkAdmin => '当前客户端仅可查看网络状态。',
+      _ when dual && _confirmNetwork =>
+        '改为${link.preferWifi ? link.cellName : "Wi-Fi"}优先，保留两条连接。视频可能短暂中断。',
+      _ when dual && link.wifiOnline == false && link.cellularOnline == false =>
+        '两条线路均未连通，正在自动检测',
+      _
+          when dual &&
+              link.preferredNetwork != link.network &&
+              (link.preferWifi ? link.wifiOnline : link.cellularOnline) ==
+                  false =>
+        '首选${link.preferredName}暂不可用，恢复稳定后将自动切回。',
+      _ when dual =>
+        _networkNote ?? '首选${link.preferredName}，断网自动切换。选择首选网络不会关闭 Wi-Fi。',
       _ when link.wifi && !link.cellular =>
         '蜂窝网络未就绪，将保持 Wi-Fi 连接。请检查 SIM 卡和运营商服务。',
       _ when !online || !link.ready => '请等待控制和视频就绪，停稳后再切换。',
@@ -57,7 +73,8 @@ extension _NetworkDialog on _ControlPageState {
       _ => _networkNote ?? 'Wi-Fi 优先时，断开后会自动使用可用的蜂窝网络。',
     };
     Widget option(bool wifi) {
-      final current = link?.wifi == wifi;
+      final dbm = _networkStale ? null : _signalDbm(link, wifi);
+      final current = link?.preferWifi == wifi;
       final selected = link != null && (current != _confirmNetwork);
       final enabled = canChoose && !selected;
       final color = selected
@@ -101,7 +118,11 @@ extension _NetworkDialog on _ControlPageState {
                       const SizedBox(width: 7),
                       Expanded(
                         child: Text(
-                          wifi ? 'Wi-Fi 优先' : '蜂窝网络',
+                          wifi
+                              ? 'Wi-Fi 优先'
+                              : dual
+                              ? '${link!.cellName}优先'
+                              : '蜂窝网络',
                           style: TextStyle(
                             fontSize: compact ? 14 : 16,
                             color: color,
@@ -118,12 +139,26 @@ extension _NetworkDialog on _ControlPageState {
                     ],
                   ),
                   const SizedBox(height: 5),
-                  Text(
-                    wifi
-                        ? '自动切换'
-                        : link?.cellular == false
-                        ? '未就绪'
-                        : '5G / 4G 自动选择',
+                  Text.rich(
+                    TextSpan(
+                      text: dual
+                          ? link!.linkState(wifi)
+                          : wifi
+                          ? '自动切换'
+                          : link?.cellular == false
+                          ? '未就绪'
+                          : '5G / 4G 自动选择',
+                      children: [
+                        if (dbm != null)
+                          TextSpan(
+                            text: ' · $dbm dBm',
+                            style: TextStyle(
+                              color: _signalColor(dbm, wifi),
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                      ],
+                    ),
                     style: const TextStyle(color: Colors.white60, fontSize: 12),
                   ),
                 ],
@@ -172,7 +207,11 @@ extension _NetworkDialog on _ControlPageState {
                       const SizedBox(width: 12),
                       Expanded(
                         child: Text(
-                          '当前  $active',
+                          _networkStale
+                              ? '上次  $active'
+                              : dual
+                              ? '主网络  $active'
+                              : '当前  $active',
                           style: const TextStyle(
                             fontSize: 13,
                             color: consoleAccent,

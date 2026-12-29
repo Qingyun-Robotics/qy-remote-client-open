@@ -5,6 +5,8 @@ import 'package:d1_partner/src/official/monitor_wall.dart';
 import 'package:d1_partner/src/robot.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // 所有设备和状态变化来自离线演示，接管只进入记录参数的测试路由。
 class _Robot extends RobotSdk {
@@ -12,6 +14,22 @@ class _Robot extends RobotSdk {
   bool get demo => true;
   @override
   Future<String> version() async => '1.3.0';
+  String? storedProducts;
+  @override
+  Future<dynamic> invokePlatform(
+    String method,
+    Map<String, Object> args,
+  ) async {
+    if (args['key'] == 'bodyProducts') {
+      if (method == 'readPreferences') return storedProducts;
+      if (method == 'writePreferences') {
+        storedProducts = args['value'] as String;
+        return null;
+      }
+    }
+    return super.invokePlatform(method, args);
+  }
+
   int requests = 0, stops = 0, exits = 0;
   Completer<List<RobotDevice>>? pending;
   Completer<void>? stopped;
@@ -89,6 +107,76 @@ Future<void> _tap(WidgetTester t, Finder target) async {
 }
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  void installedVersion(String version, String build) {
+    PackageInfo.setMockInitialValues(
+      appName: '具安远控',
+      packageName: 'com.example.d1_partner',
+      version: version,
+      buildNumber: build,
+      buildSignature: '',
+    );
+  }
+
+  testWidgets('182 App 设置记住双摇杆显示选择，重进后可以恢复', (t) async {
+    installedVersion('2.2.0', '182');
+    for (final initial in [true, false]) {
+      await _show(t, size: const Size(960, 540));
+      await _tap(t, find.byIcon(Icons.settings_outlined));
+      final row = find.byKey(const Key('show-virtual-joysticks'));
+      expect(t.widget<SwitchListTile>(row).value, initial);
+      await _tap(t, find.text('显示虚拟摇杆'));
+      expect(t.widget<SwitchListTile>(row).value, !initial);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool('qy.ui.showVirtualJoysticks'), !initial);
+      await t.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets('关于应用和第三方许可都显示本机版本与构建号', (t) async {
+    installedVersion('3.4.5', '982');
+    await _show(t, size: const Size(960, 540));
+    await _tap(t, find.byIcon(Icons.settings_outlined));
+    expect(find.text('应用版本　3.4.5 (982)'), findsOneWidget);
+    expect(find.text('SDK 版本　1.3.0'), findsOneWidget);
+    await _tap(t, find.text('第三方许可'));
+    final licenses = t.widget<LicensePage>(find.byType(LicensePage));
+    expect(licenses.applicationVersion, '3.4.5 (982)');
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('无构建号时仅显示版本，缺失版本时不借用 SDK 版本', (t) async {
+    for (final version in ['3.1.2', '']) {
+      installedVersion(version, '');
+      await _show(t);
+      await _tap(t, find.byIcon(Icons.settings_outlined));
+      final label = version.isEmpty ? '暂未获取' : version;
+      expect(find.text('应用版本　$label'), findsOneWidget);
+      expect(find.text('SDK 版本　1.3.0'), findsOneWidget);
+      await t.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets('163 设备资料按机身记住人工修正，可恢复自动识别', (t) async {
+    final robot = await _show(t, size: const Size(1280, 800));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+    expect(find.text('智身 ZSL-1'), findsOneWidget);
+    await _tap(t, find.byKey(const Key('body-model-choice')));
+    await _tap(t, find.text('智元 D1'));
+    await _frame(t);
+    expect(find.text('智元 D1'), findsOneWidget);
+    final saved = await robot.readPreferences('bodyProducts');
+    expect(saved, contains('d1'));
+    expect(saved, isNot(contains('DEMO')));
+    await _tap(t, find.byKey(const Key('body-model-choice')));
+    await _tap(t, find.text('自动识别'));
+    await _frame(t);
+    expect(find.text('智身 ZSL-1'), findsOneWidget);
+    expect(await robot.readPreferences('bodyProducts'), '{}');
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final size in [
     const Size(320, 568),
     const Size(568, 270),
@@ -96,6 +184,7 @@ void main() {
     const Size(1200, 800),
   ]) {
     testWidgets('设备详情、搜索、刷新和账号退出 $size', (t) async {
+      installedVersion('2.2.0', '171');
       final r = await _show(t, size: size);
       expect(find.byType(MonitorWall), findsOneWidget);
       expect(find.byTooltip('返回设备列表'), findsNothing);
@@ -158,6 +247,7 @@ void main() {
       await t.ensureVisible(find.text('关于应用', skipOffstage: false));
       await _frame(t);
       expect(find.text('具安远控'), findsOneWidget);
+      expect(find.text('应用版本　2.2.0 (171)'), findsOneWidget);
       expect(find.text('SDK 版本　1.3.0'), findsOneWidget);
       await t.ensureVisible(find.text('退出登录', skipOffstage: false));
       await _frame(t);
@@ -314,7 +404,7 @@ void main() {
     expect(find.text('上装在线'), findsWidgets);
     expect(find.text('机器狗型号'), findsOneWidget);
     expect(find.text('上次识别'), findsOneWidget);
-    expect(find.text('智身 XG'), findsOneWidget);
+    expect(find.text('智身 ZSL-1'), findsOneWidget);
     expect(find.text('仅查看和监看'), findsOneWidget);
     expect(find.text('未连接'), findsOneWidget);
     r.pending = Completer<List<RobotDevice>>();

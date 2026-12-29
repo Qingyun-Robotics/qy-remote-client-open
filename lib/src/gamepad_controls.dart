@@ -51,9 +51,9 @@ extension _GamepadControls on _ControlPageState {
       case GamepadButton.left:
         _padPosture(_movementMode);
       case GamepadButton.right:
-        if (!_hasGo2Gears) {
+        if (!_hasGears) {
           _padPosture('lowSpeed');
-        } else if (_canShift) {
+        } else if (_canPreviewGear) {
           _openOverlay(_OverlayPanel.speed);
         }
     }

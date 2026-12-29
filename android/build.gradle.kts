@@ -23,3 +23,11 @@ subprojects {
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
+
+// Compile Android libraries against the same platform as the host application.
+subprojects {
+    plugins.withId("com.android.library") {
+        extensions.getByType<com.android.build.api.variant.LibraryAndroidComponentsExtension>()
+            .finalizeDsl { it.compileSdk = 36 }
+    }
+}

@@ -151,7 +151,7 @@ extension _DesktopControls on _ControlPageState {
       _openOverlay(panel);
       return handled;
     }
-    if (key == PhysicalKeyboardKey.keyZ && _hasGo2Gears) {
+    if (key == PhysicalKeyboardKey.keyZ && _hasGears) {
       if (_canShift) _openOverlay(_OverlayPanel.speed);
       return handled;
     }
@@ -248,19 +248,16 @@ extension _DesktopControls on _ControlPageState {
     }
     if (_overlay == _OverlayPanel.volume) {
       final step = switch (key) {
-        PhysicalKeyboardKey.arrowLeft => ('micGain', -.5),
-        PhysicalKeyboardKey.arrowRight => ('micGain', .5),
-        PhysicalKeyboardKey.arrowDown => ('speakerGain', -.5),
-        PhysicalKeyboardKey.arrowUp => ('speakerGain', .5),
+        PhysicalKeyboardKey.arrowLeft || PhysicalKeyboardKey.arrowDown => -5.0,
+        PhysicalKeyboardKey.arrowRight || PhysicalKeyboardKey.arrowUp => 5.0,
         _ => null,
       };
       if (step == null) return false;
-      if (!_idle || !_ready || !_video) return true;
-      final previous = _gainDraft[step.$1] ?? _gains[step.$1] ?? 1.0;
-      final next = (previous + step.$2).clamp(0.0, 10.0);
-      if (previous != next) {
-        _draftGain(step.$1, next);
-      }
+      final previous = _gainDraft ?? _speakerGain;
+      if (previous == null || _gainLoading || !_idle || !_ready || !_video)
+        return true;
+      final next = (previous + step).clamp(0.0, 100.0);
+      if (previous != next) _draftGain(next);
       return true;
     }
     return false;
@@ -298,8 +295,15 @@ extension _DesktopControls on _ControlPageState {
                   if (_allows('stand')) ('↑', '站起'),
                   if (_allows('lie')) ('↓', '趴下'),
                   if (_allows('move') || _allows('stay'))
-                    ('←', _liveChassis?.isGo2 == true ? '平衡站立' : '切换原地与移动模式'),
-                  if (_hasGo2Gears)
+                    (
+                      '←',
+                      _liveChassis?.isGo2 == true
+                          ? '平衡站立'
+                          : _liveChassis?.isX1 == true
+                          ? '移动模式'
+                          : '切换原地与移动模式',
+                    ),
+                  if (_hasGears)
                     ('→', '速度档位 · ↑ ↓ 选择，→ 确认，← 取消')
                   else if (_allows('lowSpeed'))
                     ('→', '低速'),
@@ -315,10 +319,13 @@ extension _DesktopControls on _ControlPageState {
                   ('A / D', '左移 / 右移'),
                   ('Q / E', '左转 / 右转'),
                   if (_allows('move') || _allows('stay'))
-                    ('Shift', '切换原地与移动模式'),
+                    (
+                      'Shift',
+                      _liveChassis?.isX1 == true ? '移动模式' : '切换原地与移动模式',
+                    ),
                   if (_allows('stand')) ('9', '站起'),
                   if (_allows('lie')) ('0', '趴下'),
-                  if (_hasGo2Gears)
+                  if (_hasGears)
                     ('Z', '选择速度档位')
                   else if (_allows('lowSpeed'))
                     ('Z', '低速'),
@@ -327,7 +334,7 @@ extension _DesktopControls on _ControlPageState {
                   ('B', '轮换单屏、画中画、左右双屏'),
                   ('P / L', '开关画中画 / 交换主副画面'),
                   if (_hasTools) ('F', '灯光 · 1 近光、2 远光、3 警灯、4 模式、5 全关、R 刷新'),
-                  if (_hasTools) ('V', '音量 · ← → 麦克风、↓ ↑ 扬声器，应用后生效'),
+                  if (_hasTools) ('V', '机器人音量 · 方向键调节，应用后生效'),
                   if (_hasTools) ('T', '文字喊话 · ⌘ / Ctrl + 回车发送'),
                   ('/', '快捷键帮助'),
                   ('Tab / 回车', '选择工具中的控件 / 确认'),

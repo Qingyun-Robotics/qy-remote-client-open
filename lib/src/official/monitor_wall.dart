@@ -128,6 +128,9 @@ class _MonitorWallState extends State<MonitorWall> {
   int _page = 0;
   late bool _paused = widget.initiallyPaused;
   bool _switching = false;
+  // PageView and GridView can replace their entire subtrees on resize.
+  // Reparent only visible streams, never an off-screen subscription.
+  final _videoKeys = <String, GlobalKey>{};
   int _columns = 3;
   int _rows = 3;
   int get _pageSize => _columns * _rows;
@@ -207,13 +210,30 @@ class _MonitorWallState extends State<MonitorWall> {
 
   @override
   Widget build(BuildContext context) {
-    // 先让上一屏的平台视图卸载，再为新屏创建视图。预构建的相邻页只画占位卡片。
+    // 保留前后两屏共同可见的桌面视频。其余旧视图卸载后再创建新增视频。
     if (_switching) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _switching) setState(() => _switching = false);
       });
     }
     final devices = _filtered(widget.devices);
+    if (_desktop) {
+      final visible = devices
+          .skip(_page * _pageSize)
+          .take(_pageSize)
+          .where((d) => !_paused && d.boardOnline)
+          .map((d) => d.sn)
+          .toSet();
+      _videoKeys.removeWhere((sn, _) => !visible.contains(sn));
+      if (!_switching) {
+        for (final sn in visible) {
+          _videoKeys.putIfAbsent(
+            sn,
+            () => GlobalKey(debugLabel: 'monitor-video'),
+          );
+        }
+      }
+    }
     final wall = Material(
       color: consoleBlack,
       child: Column(
@@ -298,10 +318,15 @@ class _MonitorWallState extends State<MonitorWall> {
                               paused: _paused,
                               video:
                                   page == _page &&
-                                      !_switching &&
+                                      (_desktop
+                                          ? _videoKeys.containsKey(device.sn)
+                                          : !_switching) &&
                                       !_paused &&
                                       available
                                   ? RobotVideo(
+                                      key: _desktop
+                                          ? _videoKeys[device.sn]
+                                          : null,
                                       robot: widget.robot,
                                       sn: device.sn,
                                       control: false,
@@ -782,13 +807,16 @@ class _MonitorTile extends StatelessWidget {
         onTap: onOpen,
         child: LayoutBuilder(
           builder: (context, box) {
+            final compact = box.maxWidth < 240;
+            final inset = compact ? 6.0 : 8.0;
             final preview = Stack(
               fit: StackFit.expand,
               children: [
                 if (video != null)
                   IgnorePointer(child: video)
                 else
-                  Center(
+                  Padding(
+                    padding: EdgeInsets.only(top: device.enabled ? 28 : 0),
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Column(
@@ -801,7 +829,7 @@ class _MonitorTile extends StatelessWidget {
                             color: desktop
                                 ? Colors.white60
                                 : const Color(0xffaaaab0),
-                            size: desktop ? 40 : 24,
+                            size: desktop && box.maxHeight >= 124 ? 40 : 24,
                           ),
                           if (status != null) ...[
                             const SizedBox(height: 6),
@@ -833,9 +861,9 @@ class _MonitorTile extends StatelessWidget {
                   ),
                 if (device.enabled)
                   Positioned(
-                    top: 8,
-                    left: 8,
-                    right: 8,
+                    top: inset,
+                    left: inset,
+                    right: inset,
                     child: Align(
                       alignment: Alignment.topLeft,
                       child: Container(
@@ -844,7 +872,7 @@ class _MonitorTile extends StatelessWidget {
                           vertical: 3,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.black54,
+                          color: const Color(0xb3000000),
                           borderRadius: BorderRadius.circular(6),
                         ),
                         child: _BoardAndDog(
@@ -852,7 +880,7 @@ class _MonitorTile extends StatelessWidget {
                           demo: video?.robot.demo == true,
                           wide: desktop && box.maxWidth > 460,
                           phone: phone,
-                          small: box.maxHeight < 105,
+                          compact: compact,
                         ),
                       ),
                     ),
@@ -922,7 +950,19 @@ class _MonitorTile extends StatelessWidget {
                               ),
                             ),
                           const SizedBox(width: 8),
-                          if (local != null) ...[
+                          // Live video carries its own measured route. The saved
+                          // network preference can differ while P2P is active.
+                          if (video != null && backup) ...[
+                            const Tooltip(
+                              message: '连接方式 · 自动回云',
+                              child: Icon(
+                                Icons.info_outline,
+                                size: 16,
+                                color: Colors.white70,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                          ] else if (video == null && local != null) ...[
                             Tooltip(
                               message: '连接方式 · $route',
                               child: Row(
@@ -1063,62 +1103,86 @@ class _BoardAndDog extends StatelessWidget {
     required this.demo,
     required this.wide,
     required this.phone,
-    required this.small,
+    required this.compact,
   });
   final RobotDevice device;
-  final bool demo, wide, small, phone;
+  final bool demo, wide, phone, compact;
 
   @override
   Widget build(BuildContext context) {
     final chassis = device.chassis;
     final board = demo ? '演示 · ${device.boardStatus}' : device.boardStatus;
-    final textStyle = TextStyle(
-      fontSize: wide ? (phone ? 12 : 14) : 11,
-      height: 1.35,
-      fontWeight: FontWeight.w600,
-    );
+    final reading = device.x1Reading;
+    final body = switch (device.bodyOnline) {
+      false => '设备离线',
+      true when device.dogModel == null => '设备在线',
+      true => device.dogSummary,
+    };
+    final shortBody =
+        compact && device.bodyOnline && chassis?.monitorOnly != true;
+    final percent = reading?.power ?? device.batteryPercent;
+    final battery = percent == null ? '—' : '$percent%';
+    final bodyColor = device.bodyOnline
+        ? consoleAccent
+        : device.boardOnline
+        ? const Color(0xffffcf82)
+        : Colors.white70;
+    final waiting =
+        device.boardOnline &&
+        chassis != null &&
+        chassis.isGo2 &&
+        chassis.state == 'waiting';
     return Tooltip(
-      message:
-          device.boardOnline &&
-              chassis != null &&
-              chassis.isGo2 &&
-              chassis.state == 'waiting'
+      message: waiting
           ? '$board · 宇树 Go2 · ${chassis.stateLabel}'
-          : '$board · ${device.dogSummary}',
-      child: Text.rich(
-        TextSpan(
-          children: [
-            TextSpan(
-              text: '● $board',
-              style: textStyle.copyWith(
-                color: device.boardOnline ? consoleAccent : Colors.white70,
-              ),
-            ),
-            TextSpan(
-              text: wide || small ? '   |   ' : '\n',
-              style: textStyle.copyWith(color: Colors.white54),
-            ),
-            TextSpan(
-              text: device.dogSummary,
-              style: textStyle.copyWith(
-                color: device.bodyOnline
-                    ? consoleAccent
-                    : device.boardOnline
-                    ? const Color(0xffffcf82)
-                    : Colors.white70,
-              ),
-            ),
-            if (device.batteryPercent case final int percent)
+          : '$board · $body',
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.centerLeft,
+        child: Text.rich(
+          TextSpan(
+            children: [
               TextSpan(
-                text: '  $percent%',
-                style: textStyle.copyWith(
-                  color: percent < 20 ? Colors.orangeAccent : consoleAccent,
+                text: compact ? board : '● $board',
+                style: TextStyle(
+                  color: device.boardOnline ? consoleAccent : Colors.white70,
                 ),
               ),
-          ],
+              TextSpan(
+                text: '  ${device.boardCpuTemperatureText}',
+                style: TextStyle(
+                  color: device.boardOnline ? Colors.white : Colors.white70,
+                ),
+              ),
+              TextSpan(
+                text: compact ? ' | ' : '   |   ',
+                style: const TextStyle(color: Colors.white54),
+              ),
+              TextSpan(
+                text: shortBody ? '设备在线' : body,
+                style: TextStyle(color: bodyColor),
+              ),
+              TextSpan(
+                text: '  $battery',
+                style: TextStyle(
+                  color: percent == null ? bodyColor : Colors.white,
+                ),
+              ),
+            ],
+          ),
+          key: ValueKey('monitor-status-${device.sn}'),
+          style: TextStyle(
+            fontSize: compact
+                ? 11
+                : wide
+                ? (phone ? 13 : 14)
+                : 12,
+            height: 1.3,
+            fontWeight: FontWeight.w600,
+          ),
+          maxLines: 1,
+          softWrap: false,
         ),
-        maxLines: small ? 1 : 2,
-        overflow: TextOverflow.ellipsis,
       ),
     );
   }

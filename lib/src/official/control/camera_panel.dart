@@ -120,6 +120,8 @@ class _CameraPanelState extends State<CameraPanel> {
     setState(() {
       if (occupied >= 0) _directions[occupied] = _directions[index];
       _directions[index] = direction;
+      // Do not submit a pending side-only profile as a front/rear edit.
+      _targets.removeWhere((n, q) => !q.allowedFor(_directions[n - 1]));
       _message = null;
     });
   }
@@ -336,7 +338,8 @@ class _CameraPanelState extends State<CameraPanel> {
                 key: ValueKey('quality-${lens.number}'),
                 desktop: widget.robot.isDesktop,
                 offerPreview: widget.robot.isDesktop,
-                initial: lens.target,
+                direction: lens.direction,
+                initial: CameraQuality.forLens(lens.direction, lens.target),
                 enabled: _canEdit && !_dirty(s),
                 onSave: (target) => _request(
                   () => widget.robot.cameraQuality(s, lens.number, target),
@@ -510,14 +513,18 @@ class _CameraPanelState extends State<CameraPanel> {
           ),
         ),
         if (settings.quality)
-          for (final (i, label, values, unit) in [
-            (0, '分辨率', CameraQuality.resolutions, 'p'),
-            (1, '帧率', CameraQuality.frameRates, ' fps'),
-            (2, '码率', CameraQuality.bitrates, ' kbps'),
+          for (final (i, label, choices, unit) in [
+            (0, '分辨率', CameraQuality.resolutionsFor, 'p'),
+            (1, '帧率', CameraQuality.ratesFor, ' fps'),
+            (2, '码率', CameraQuality.bitratesFor, ' kbps'),
           ])
             row(label, (lens) {
-              final q = _targets[lens.number] ?? lens.target;
-              final options = [q?.resolution, q?.fps, q?.kbps];
+              final direction = _directions[lens.number - 1];
+              final values = choices(direction);
+              final q =
+                  _targets[lens.number] ??
+                  CameraQuality.forLens(direction, lens.target);
+              final options = [q.resolution, q.fps, q.kbps];
               return _pick(
                 'camera-${lens.number}-$i',
                 options[i],
@@ -527,9 +534,9 @@ class _CameraPanelState extends State<CameraPanel> {
                   options[i] = value;
                   _message = null;
                   _targets[lens.number] = CameraQuality(
-                    options[0] ?? 720,
-                    options[1] ?? 30,
-                    options[2] ?? 1200,
+                    options[0],
+                    options[1],
+                    options[2],
                   );
                 }),
               );
@@ -554,6 +561,14 @@ class _CameraPanelState extends State<CameraPanel> {
             if (_directions[lens.number - 1] == side) lens,
     ];
     final pending = s != null && (_dirty(s) || _targets.isNotEmpty);
+    final extendedSides = [
+      if (s != null && s.focus)
+        for (final lens in lenses)
+          if (CameraQuality.isSide(lens.direction) &&
+              s.streaming(lens.direction) &&
+              (lens.target?.kbps ?? 0) > 1600)
+            lens,
+    ];
     return SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -570,6 +585,38 @@ class _CameraPanelState extends State<CameraPanel> {
           if (!lan && !legacy && lenses.isNotEmpty && s != null) ...[
             for (var i = 0; i < lenses.length; i += 2)
               _pairTable(s, lenses.skip(i).take(2).toList()),
+            if (extendedSides.isNotEmpty && !pending) ...[
+              _note('超过 1600 kbps 时可指定一路优先，本次控制有效。'),
+              Wrap(
+                spacing: 12,
+                children: [
+                  for (final lens in extendedSides)
+                    TextButton(
+                      key: ValueKey('focus-${lens.direction}'),
+                      onPressed: !_canEdit
+                          ? null
+                          : () => _request(
+                              () => widget.robot.cameraFocus(s, lens.number),
+                              success:
+                                  '已优先分配给${CameraSettings.directions[lens.direction]}摄',
+                            ),
+                      child: Text(
+                        '${CameraSettings.directions[lens.direction]}摄优先',
+                      ),
+                    ),
+                  TextButton(
+                    key: const Key('focus-clear'),
+                    onPressed: !_canEdit
+                        ? null
+                        : () => _request(
+                            () => widget.robot.cameraFocus(s, 0),
+                            success: '已取消码率优先',
+                          ),
+                    child: const Text('取消优先'),
+                  ),
+                ],
+              ),
+            ],
             if (pending) _note('将停车并更新上装，可能短暂中断所有终端的画面。'),
             SizedBox(height: _short ? 8 : 16),
             Center(
@@ -762,6 +809,7 @@ class _QualityEditor extends StatefulWidget {
   const _QualityEditor({
     super.key,
     this.initial,
+    this.direction = '',
     required this.desktop,
     this.legacy = false,
     this.offerPreview = false,
@@ -769,6 +817,7 @@ class _QualityEditor extends StatefulWidget {
     required this.onSave,
   });
   final CameraQuality? initial;
+  final String direction;
   final bool desktop, legacy, enabled, offerPreview;
   final ValueChanged<CameraQuality?> onSave;
   @override
@@ -810,7 +859,7 @@ class _QualityEditorState extends State<_QualityEditor> {
         resolution,
         widget.legacy
             ? CameraQuality.singleResolutions
-            : CameraQuality.resolutions,
+            : CameraQuality.resolutionsFor(widget.direction),
         'p',
         (v) {
           resolution = v;
@@ -820,16 +869,18 @@ class _QualityEditorState extends State<_QualityEditor> {
       _picker(
         'fps',
         fps,
-        widget.legacy && resolution == 1080
-            ? const [30]
-            : CameraQuality.frameRates,
+        widget.legacy
+            ? (resolution == 1080 ? const [30] : CameraQuality.singleFrameRates)
+            : CameraQuality.ratesFor(widget.direction),
         ' 帧/秒',
         (v) => fps = v,
       ),
       _picker(
         'kbps',
         kbps,
-        widget.legacy ? CameraQuality.singleBitrates : CameraQuality.bitrates,
+        widget.legacy
+            ? CameraQuality.singleBitrates
+            : CameraQuality.bitratesFor(widget.direction),
         ' kbps',
         (v) => kbps = v,
       ),
@@ -839,8 +890,8 @@ class _QualityEditorState extends State<_QualityEditor> {
           onPressed: !widget.enabled
               ? null
               : () => setState(() {
-                  resolution = 480;
-                  fps = 15;
+                  resolution = 720;
+                  fps = 10;
                   kbps = 400;
                 }),
           icon: const Icon(Icons.data_saver_on_outlined, size: 17),
@@ -860,7 +911,7 @@ class _QualityEditorState extends State<_QualityEditor> {
         ).withEnterHint(widget.desktop),
       if (widget.offerPreview)
         const Text(
-          '省流预设为 480p、15 帧/秒、400 kbps。点击“应用画质”后会更改板端设置，影响所有观看此镜头的终端。',
+          '省流预设为 720p、10 帧/秒、400 kbps。点击“应用画质”后会更改板端设置，影响所有观看此镜头的终端。',
           style: TextStyle(fontSize: 12, color: ControlWorkspace.textMuted),
         ),
     ],

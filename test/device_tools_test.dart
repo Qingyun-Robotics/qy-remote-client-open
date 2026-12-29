@@ -53,6 +53,39 @@ class _ChangingRobot extends _DemoRobot {
   }
 }
 
+class _WheelReadingRobot extends _DemoRobot {
+  @override
+  Future<List<RobotDevice>> devices() async => [
+    const RobotDevice(
+      sn: 'DEMO-X1',
+      name: 'X1 轮足',
+      online: true,
+      dog: true,
+      capabilities: {
+        'chassis': {
+          'driver': 'dobot_x1',
+          'model': 'miniQuadW',
+          'variant': 'wheeled',
+          'state': 'ready',
+          'generation': 'demo',
+          'transport': 'http',
+          'readOnly': false,
+          'locked': false,
+          'occupied': false,
+          'actions': ['joystick', 'stop', 'emergency'],
+        },
+        'cpuTemperature': 41.2,
+        'x1Sample': {
+          'at': 1798165600000,
+          'live': false,
+          'power': 0,
+          'temperature': 37.5,
+        },
+      },
+    ),
+  ];
+}
+
 class _TemperatureRobot extends _DemoRobot {
   _TemperatureRobot({
     this.bound = true,
@@ -123,6 +156,12 @@ class _ChannelRobot extends RobotSdk {
 }
 
 class _HistoryRobot extends _ChannelRobot {
+  _HistoryRobot({this.hasUpdates = false, this.pollGate});
+  final Completer<void>? pollGate;
+  int reads = 0;
+  final bool hasUpdates;
+  final started = <Map<String, Object>>[];
+  int stopped = 0;
   static const sn = 'TESTD1000000001';
   static const notes =
       '智能风扇改为按上装 CPU 大小核的最高温度调节。\n60℃ 开启，50℃ 关闭，中间保持原状态。保留已设置的风扇模式。';
@@ -142,18 +181,36 @@ class _HistoryRobot extends _ChannelRobot {
     String method,
     Map<String, Object> args,
   ) async {
+    if (method == 'deviceOtaStart') started.add(args);
+    if (method == 'stopMonitors') stopped++;
     if (method != 'deviceOtaStatus') return null;
+    if (++reads == 2 && pollGate != null) await pollGate!.future;
     return {
       'currentVersion': '0.1.18',
       'ready': true,
-      'releases': [],
+      'releases': [
+        if (hasUpdates) ...[
+          {
+            'version': '0.1.20',
+            'id': '20',
+            'size': 2048,
+            'notes': '  $notes  ',
+          },
+          {'version': '0.1.19', 'id': '19', 'size': 1024},
+        ],
+      ],
       'tasks': [
         {
           'id': 'new',
           'version': '0.1.18',
-          'status': 'succeeded',
-          'progress': 100,
-          'notes': '  $notes  ',
+          'status': pollGate != null && reads < 3 ? 'installing' : 'succeeded',
+          'progress': pollGate == null || reads >= 3
+              ? 100
+              : reads == 1
+              ? 47
+              : 62,
+          'notes': '旧版发布说明',
+          'updatedAt': '2026-12-25T16:17:18',
         },
         {
           'id': 'old',
@@ -161,6 +218,20 @@ class _HistoryRobot extends _ChannelRobot {
           'status': 'failed',
           'progress': 24,
           'message': 'internal diagnostics',
+          'errorCode': 'NO_SPACE',
+          'updatedAt': '2026-12-24T15:13:00',
+        },
+        {
+          'id': 'third',
+          'version': '0.1.16',
+          'status': 'rolled_back',
+          'progress': 94,
+        },
+        {
+          'id': 'fourth',
+          'version': '0.1.15',
+          'status': 'cancelled',
+          'progress': 5,
         },
       ],
     };
@@ -217,6 +288,14 @@ void main() {
     await _tap(t, find.text('申请控制'));
     await _tap(t, find.text('进入控制'));
     expect(find.text('控制 巡检一号 · 巡检一号'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('公开版仅提供授权维护，不显示日志上传', (t) async {
+    await _open(t, _DesktopPanel(), size: const Size(1280, 800));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
+    expect(find.text('OTA 升级'), findsOneWidget);
+    expect(find.text('上传日志'), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
@@ -398,7 +477,8 @@ void main() {
     await robot.cancelOta(sn, active.tasks.first.id, confirmed: true);
     final done = await robot.otaStatus(sn);
     expect(done.tasks.first.status, 'cancelled');
-    expect(done.tasks.first.notes, active.tasks.first.notes);
+    expect(release.notes, isNotEmpty);
+    expect(done.tasks.first.problem, isNull);
     expect(done.hasActiveTask, isFalse);
     expect(
       const RobotOtaTask(
@@ -487,32 +567,155 @@ void main() {
     await _tap(t, find.text('解绑设备'));
     expect(find.byKey(const Key('device-secret')), findsNothing);
     await _tap(t, find.text('解绑'));
+    expect(find.textContaining('解绑后保留原激活码'), findsOneWidget);
     await _tap(t, find.text('确认解绑'));
     expect((await robot.devices()).length, 3);
     expect(find.text('设备监控'), findsOneWidget);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
-  for (final width in [320.0, 1440.0]) {
-    testWidgets('升级记录显示对应版本的多行说明，旧记录可无说明 ($width)', (t) async {
-      await _open(t, _HistoryRobot(), size: Size(width, 860));
+  for (final size in [
+    const Size(320, 568),
+    const Size(920, 412),
+    const Size(1440, 860),
+  ]) {
+    testWidgets('OTA 轮询期间固定卡片和滚动位置，仅刷新任务与上报时间 ($size)', (t) async {
+      final gate = Completer<void>();
+      final robot = _HistoryRobot(pollGate: gate);
+      await _open(t, robot, size: size);
+      await _tap(t, find.byKey(const Key('monitor-info-${_HistoryRobot.sn}')));
+      await _tap(t, find.text('OTA 升级'));
+      final header = find.text('当前版本').last;
+      final history = find.text('升级记录');
+      await t.ensureVisible(history);
+      await t.pumpAndSettle();
+      final widget = t.widget(header);
+      final pos = t.getTopLeft(history);
+      void stable() {
+        expect(identical(t.widget(header), widget), isTrue);
+        expect(t.getTopLeft(history), pos);
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      }
+
+      expect(find.textContaining('47%'), findsOneWidget);
+      await t.pump(const Duration(seconds: 4));
+      await t.pump();
+      expect(robot.reads, 2);
+      stable();
+      gate.complete();
+      await t.pump();
+      await t.pump();
+      stable();
+      expect(find.textContaining('62%'), findsOneWidget);
+      await t.pump(const Duration(seconds: 4));
+      await t.pumpAndSettle();
+      expect(find.textContaining('更新成功'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await t.pump(const Duration(seconds: 5));
+      expect(robot.reads, 3);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('升级历史只显示近期状态、时间和简短问题，可展开收起 ($size)', (t) async {
+      await _open(t, _HistoryRobot(), size: size);
       await _tap(t, find.byKey(const Key('monitor-info-${_HistoryRobot.sn}')));
       await _tap(t, find.text('OTA 升级'));
       expect(find.text('暂无已批准的新版本'), findsOneWidget);
-      expect(find.text('更新说明'), findsNWidgets(2));
-      expect(find.text(_HistoryRobot.notes), findsOneWidget);
-      expect(find.text('暂无更新说明'), findsOneWidget);
+      expect(find.text('更新说明'), findsNothing);
+      expect(find.text('旧版发布说明'), findsNothing);
+      expect(find.text('暂无更新说明'), findsNothing);
       expect(find.text('internal diagnostics'), findsNothing);
       expect(find.text('更新上装'), findsNothing);
-      await t.ensureVisible(find.text(_HistoryRobot.notes));
-      await t.pumpAndSettle();
-      expect(
-        t.getBottomLeft(find.text(_HistoryRobot.notes)).dy,
-        lessThan(t.getTopLeft(find.textContaining('0.1.17 ·')).dy),
-      );
+      expect(find.text('0.1.18 · 更新成功'), findsOneWidget);
+      expect(find.text('2026-12-25 16:17:18'), findsOneWidget);
+      expect(find.text('上装存储空间不足。'), findsOneWidget);
+      expect(find.text('0.1.16 · 已恢复原版本'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.textContaining('0.1.15'), findsNothing);
+      await _tap(t, find.text('查看全部 4 条记录'));
+      expect(find.text('0.1.15 · 已取消'), findsOneWidget);
+      await _tap(t, find.text('收起记录'));
+      expect(find.textContaining('0.1.15'), findsNothing);
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('上装更新弹窗只显示所选版本的说明，确认前不发任务 ($size)', (t) async {
+      final robot = _HistoryRobot(hasUpdates: true);
+      await _open(t, robot, size: size);
+      await _tap(t, find.byKey(const Key('monitor-info-${_HistoryRobot.sn}')));
+      await _tap(t, find.text('OTA 升级'));
+      final stops = robot.stopped;
+      expect(find.text(_HistoryRobot.notes), findsNothing);
+      await _tap(t, find.text('更新上装').last);
+      expect(find.text('上装更新至 0.1.19？'), findsOneWidget);
+      expect(find.text('暂无更新说明'), findsOneWidget);
+      expect(find.text(_HistoryRobot.notes), findsNothing);
+      await _tap(t, find.text('取消'));
+      await _tap(t, find.text('更新上装').first);
+      expect(find.text('上装更新至 0.1.20？'), findsOneWidget);
+      expect(find.text('更新说明'), findsOneWidget);
+      expect(find.text(_HistoryRobot.notes), findsOneWidget);
+      expect(find.textContaining('请停稳禁动'), findsOneWidget);
+      expect(robot.started, isEmpty);
+      expect(robot.stopped, stops);
+      await _tap(t, find.text('确认更新'));
+      expect(robot.started, [
+        {'sn': _HistoryRobot.sn, 'releaseId': '20', 'confirmed': true},
+      ]);
+      expect(robot.stopped, stops + 1);
+      expect(find.text(_HistoryRobot.notes), findsNothing);
+      expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('升级问题反馈只复制选定记录及补充内容，不附带原始诊断或完整序列号', (t) async {
+    final robot = _HistoryRobot();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData')
+        copied = call.arguments['text'] as String;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await _open(t, robot, size: const Size(320, 568));
+    await _tap(t, find.byKey(const Key('monitor-info-${_HistoryRobot.sn}')));
+    await _tap(t, find.text('OTA 升级'));
+    await _tap(t, find.byKey(const Key('ota-feedback-old')));
+    expect(find.text('升级问题反馈'), findsOneWidget);
+    expect(copied, isNull);
+    await _tap(t, find.text('取消'));
+    expect(copied, isNull);
+    await _tap(t, find.byKey(const Key('ota-feedback-old')));
+    await t.enterText(find.byType(TextField), '升级时空间不足');
+    await _tap(t, find.text('复制反馈'));
+    for (final s in [
+      '升级时空间不足',
+      '任务编号 old',
+      '0001',
+      '0.1.17',
+      '上装存储空间不足',
+      '2026-12-24 15:13:00',
+    ]) {
+      expect(copied, contains(s));
+    }
+    for (final s in [
+      'internal diagnostics',
+      _HistoryRobot.sn,
+      '旧版发布说明',
+      '0.1.18',
+    ]) {
+      expect(copied, isNot(contains(s)));
+    }
+    expect(robot.started, isEmpty);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('控制端和上装共用升级入口，软件安装须确认', (t) async {
     final robot = _WithApp();
@@ -556,12 +759,51 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('越疆保留上次电量并隐藏时间，忽略旧版机身温度，保留上装温度', (t) async {
+    final robot = _WheelReadingRobot();
+    final d = (await robot.devices()).single;
+    expect(d.batteryPercent, isNull);
+    expect(d.x1Reading?.power, 0);
+    expect(X1Reading.read(d.chassis, {}), isNull);
+    expect(
+      X1Reading.read(d.chassis, {
+        'at': 12,
+        'power': 200,
+        'temperature': 255,
+        'live': false,
+      }),
+      isNull,
+    );
+    await _open(t, robot, size: const Size(920, 412));
+    await _tap(t, find.byKey(const Key('monitor-info-DEMO-X1')));
+    expect(find.text('0%'), findsOneWidget);
+    expect(find.text('41.2°C'), findsOneWidget);
+    for (final value in ['0%', '41.2°C']) {
+      expect(t.widget<Text>(find.text(value)).style?.color, Colors.white);
+    }
+    expect(find.text('37.5°C'), findsNothing);
+    expect(find.text('机身温度'), findsNothing);
+    expect(find.text('上次电量'), findsNothing);
+    expect(find.text('机身电量'), findsOneWidget);
+    expect(find.textContaining(RegExp(r'上次.*\d{1,2}:\d{2}')), findsNothing);
+    expect(d.x1Reading!.at.millisecondsSinceEpoch, 1798165600000);
+    expect(
+      X1Reading.read(d.chassis, {'at': 12, 'temperature': 37.5, 'live': true}),
+      isNull,
+    );
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Go2 待接管可见机身温度，上装显示 CPU 最高温度且不重复', (t) async {
     await _open(t, _TemperatureRobot(), size: const Size(1440, 870));
     await _tap(t, find.byKey(const Key('monitor-info-DEMO-THERMAL')));
     expect(find.text('上装 CPU 温度'), findsOneWidget);
     expect(find.text('56.4°C'), findsOneWidget);
     expect(find.text('43.0°C'), findsOneWidget);
+    for (final value in ['56.4°C', '43.0°C']) {
+      expect(t.widget<Text>(find.text(value)).style?.color, Colors.white);
+    }
     expect(find.text('61.1°C'), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });
@@ -579,7 +821,7 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('小屏资料编辑、升级确认与取消任务', (t) async {
+  testWidgets('小屏保留独立改名、升级确认与取消任务', (t) async {
     final robot = _DemoRobot();
     await _open(t, robot, size: const Size(320, 568));
     await _tap(t, find.byKey(const Key('monitor-info-DEMO-D1-01')));
@@ -589,10 +831,10 @@ void main() {
     expect(find.text('CPU 最高温度'), findsNothing);
     expect(find.text('45.3°C'), findsOneWidget);
     expect(find.text('4 路'), findsOneWidget);
-    await _tap(t, find.text('编辑资料'));
-    await t.enterText(find.byKey(const Key('device-name')), '巡检西门');
-    await _tap(t, find.text('保存修改'));
-    await _tap(t, find.text('确认保存'));
+    expect(find.text('编辑资料'), findsNothing);
+    await _tap(t, find.byKey(const Key('edit-device-name')));
+    await t.enterText(find.byKey(const Key('device-rename')), '巡检西门');
+    await _tap(t, find.text('保存名称'));
     expect((await robot.devices()).first.name, '巡检西门');
     await _tap(t, find.text('OTA 升级'));
     await _tap(t, find.text('更新上装'));

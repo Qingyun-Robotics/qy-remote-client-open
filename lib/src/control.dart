@@ -24,19 +24,39 @@ part 'gamepad_controls.dart';
 part 'official/desktop_remote.dart';
 part 'official/network_dialog.dart';
 
-enum _Go2Speed {
-  low('低速', '0.6', '0.4', '0.3', '0.6'),
-  standard('标准', '1.5', '0.8', '0.6', '1.5'),
-  high('高速', '3.8', '1.5', '1.0', '3.0');
+enum _Speed {
+  low('低速', 40, '0.6', '0.4', '0.3', '0.6'),
+  standard('标准', 70, '1.5', '0.8', '0.6', '1.5'),
+  high('高速', 100, '3.8', '1.5', '1.0', '3.0');
 
-  const _Go2Speed(
+  const _Speed(
     this.label,
+    this.x1Percent,
     this.forward,
     this.reverse,
     this.lateral,
     this.yaw,
   );
   final String label, forward, reverse, lateral, yaw;
+  final int x1Percent;
+
+  int get stickPercent => switch (this) {
+    low => 50,
+    standard => 75,
+    high => 100,
+  };
+
+  // Genisom sends scaled axes. Only the wheeled X1 sends its ratio separately.
+  List<double> scaledAxes(List<double> axes, {required bool genisom}) {
+    final percent = genisom ? stickPercent : x1Percent;
+    return [
+      for (final v in axes)
+        if (!genisom && v.abs() * percent / 100 < 0.05)
+          0
+        else
+          v * percent / 100,
+    ];
+  }
 }
 
 const _blue = Color(0xff008d7e);
@@ -81,11 +101,23 @@ class ControlPage extends StatefulWidget {
   State<ControlPage> createState() => _ControlPageState();
 }
 
-class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
+class _ControlPageState extends State<ControlPage>
+    with WidgetsBindingObserver, VirtualJoystickPreference<ControlPage> {
   final _text = TextEditingController();
   final _statusAge = Stopwatch();
   final _inputAge = Stopwatch();
   late final Timer _watch;
+  Listenable? _controlUpdates;
+  bool _pollQueued = false;
+
+  void _controlChanged() {
+    if (_polling) {
+      _pollQueued = true;
+    } else {
+      unawaited(_poll());
+    }
+  }
+
   Timer? _repeat;
   _Pane _pane = _Pane.pad;
   Map<String, dynamic> _status = {};
@@ -100,9 +132,15 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
   StreamSubscription<GamepadKey?>? _padKeySubscription;
   final _padHeld = <GamepadButton>{};
   bool _padTalking = false;
-  _Go2Speed? _padPreview;
+  _Speed? _padPreview;
   Timer? _gamepadTimeout;
+  Timer? _centerReminder, _centerSampleTimeout;
+  bool _showCenterReminder = false;
   bool _gamepadActive = false, _gamepadArmed = false;
+  // Only a real neutral from a moving physical pad opens this window. Never
+  // retain a direction or dispatch motion from a receipt callback.
+  int? _padReleaseEpoch;
+  bool _gearNeedsCenter = false;
   // 每次按下分配独立的会话标识。迟到的回执不能中断下一次按键。
   int _inputId = -1;
   PhysicalKeyboardKey? _modeKey;
@@ -113,16 +151,34 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
   final _positions = [Offset.zero, Offset.zero];
   Future<void> Function()? _sampleNow;
   _OverlayPanel? _overlay;
+  bool _pickerMonitorOnly = false;
+  int _obstacleRequest = 0;
+  bool _obstacleBusy = false;
+  bool? _obstacleOpen, _obstacleAvailable;
+  String? _obstacleNote;
+  bool get _showObstacle => _wheel && !_localRoute && !_upperOnly;
+
   bool _stay = false, _panelBusy = false, _confirmNetwork = false;
   RobotNetwork? _network;
   String? _desktopNetwork;
   String? _networkNote;
   late bool _openNetworkWhenReady = widget.openNetwork;
-  final _networkAge = Stopwatch();
-  bool _networkPending = false;
+  Timer? _networkCooldown;
+  int _networkEpoch = 0;
+  bool _dualUplink = false, _toolbarSwitch = false;
+  // The dialog can close at any time. Keep its last confirmed toolbar
+  // sample separate from the editable selection, and expire it on a failed read.
+  RobotNetwork? _uplinks;
+  String? _routeTarget;
+  int _routeChecks = 0;
+  bool _networkPending = false, _networkStale = false;
   RobotLights? _lamp;
-  final _gains = <String, double>{};
-  final _gainDraft = <String, double>{};
+  double? _speakerGain, _gainDraft;
+  Timer? _gainCooldown;
+  Future<void>? _gainRead;
+  int _gainView = 0;
+  bool _gainUnavailable = false;
+  String? _gainMessage;
   bool _motionStarted = false;
   int _revision = 0;
   bool _active = true, _focused = true, _visible = true;
@@ -153,21 +209,156 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       _fault == null &&
       _sameAttachment;
   bool get _video => !_videoRecovering && _status['video'] == true;
+
+  static const _deviceLabelLimit = 4;
+
+  String get _controlDeviceLabel {
+    final name = widget.device.name.trim();
+    final sn = widget.device.sn.trim();
+    // Cloud and LAN discovery can supply the SN as the default device name.
+    if (name.isEmpty || name == '未命名' || name == sn) {
+      return sn.characters.takeLast(_deviceLabelLimit).toString();
+    }
+    return name;
+  }
+
+  Widget _controlDeviceText({
+    required double fontSize,
+    required Color color,
+    FontWeight weight = FontWeight.w700,
+  }) {
+    final label = _controlDeviceLabel;
+    return Tooltip(
+      message: label,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: _deviceLabelLimit * fontSize),
+        child: FittedBox(
+          alignment: Alignment.centerLeft,
+          fit: BoxFit.scaleDown,
+          child: Text(
+            label.characters.take(_deviceLabelLimit).toString(),
+            key: const Key('control-device-label'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: color,
+              fontSize: fontSize,
+              fontWeight: weight,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   late final _localRoute = widget.robot.usesLan(widget.device.sn);
   late final _upperOnly = widget.robot.isDesktop && widget.device.upperOnly;
   late final _requestedChassis = widget.device.chassis;
   RobotChassis? _liveChassis;
-  _Go2Speed _go2Speed = _Go2Speed.low;
+  _Speed _speed = _Speed.low;
   String get _movementMode =>
       _allows('move') && (!_allows('stay') || _stay) ? 'move' : 'stay';
 
-  bool get _hasGo2Gears =>
-      _liveChassis?.isGo2 == true && _liveChassis!.go2SpeedLevels;
-  bool get _canShift =>
-      _idle && _movable && _hasGo2Gears && _heldKeys.isEmpty && _hands.isEmpty;
-  void _selectGo2Speed(_Go2Speed speed) {
+  bool get _x1Gears => _liveChassis?.isX1 == true && _allows('joystick');
+  bool get _x1Wheel =>
+      _liveChassis?.isX1 == true &&
+      _liveChassis?.model == 'miniQuadW' &&
+      _liveChassis?.variant == 'wheeled';
+  bool get _wheel =>
+      _bodyReceipts && _x1Wheel && (_allows('stand') || _allows('move'));
+  String get _wheelKeys =>
+      _allows('stand') ? (_allows('move') ? '↑ 站起或 ← 移动' : '↑ 站起') : '← 移动';
+  // Taking control never changes posture. Only an explicit body command
+  // can require a new posture confirmation in the current control page.
+  bool _wheelPostureBlocked = false, _wheelCentering = false;
+  bool get _wheelReady => _wheel && !_wheelPostureBlocked;
+  int _wheelRevision = 0;
+  String? _wheelPending, _resetRejection;
+
+  void _dropWheel() {
+    _padReleaseEpoch = null;
+    if (_wheelPending != null) _notice = null;
+    _wheelRevision++;
+    _wheelCentering = false;
+    _wheelPending = null;
+  }
+
+  // One neutral frame per accepted posture. Neither the initial deflection
+  // nor a stick held during this receipt may start movement.
+  Future<void> _confirmWheelCenter() async {
+    final label = _wheelPending;
+    if (label == null ||
+        _wheelCentering ||
+        !_foreground ||
+        !_bodyReady ||
+        (_gamepadSubscription != null && !_gamepadArmed))
+      return;
+    final revision = _wheelRevision;
+    setState(() {
+      _wheelCentering = true;
+      _notice = '$label已受理';
+    });
+    try {
+      await widget.robot.stop().timeout(const Duration(seconds: 3));
+      if (!mounted || revision != _wheelRevision) return;
+      if (!_bodyReady || !_foreground) {
+        _dropWheel();
+        return;
+      }
+      setState(() {
+        _wheelPostureBlocked = false;
+        _notice = null;
+      });
+    } catch (e) {
+      if (!_exitIfExpired(e) && mounted && revision == _wheelRevision) {
+        _message('回中未确认，请核实后重新按 $_wheelKeys');
+      }
+    } finally {
+      if (mounted && revision == _wheelRevision) {
+        setState(() {
+          _wheelCentering = false;
+          _wheelPending = null;
+        });
+      }
+    }
+  }
+
+  bool get _genisomGears =>
+      widget.robot.isPhoneConsole &&
+      _liveChassis?.driver == 'genisom_sdk' &&
+      _allows('joystick');
+  bool get _fullStickRange => _x1Wheel || _genisomGears;
+  bool get _percentGears => _x1Gears || _genisomGears;
+  String get _gearKey => _genisomGears
+      ? 'genisom'
+      : _x1Gears
+      ? 'x1'
+      : 'go2';
+  bool get _hasGears =>
+      _percentGears ||
+      (_liveChassis?.isGo2 == true && _liveChassis!.go2SpeedLevels);
+  // Only the current physical gesture may continue during preview. A
+  // new push cannot begin through the picker, even after a valid stop.
+  bool get _canPreviewGear =>
+      _inputAvailable &&
+      _movable &&
+      _hasGears &&
+      (_motionIdle || (widget.robot.isPhoneConsole && _gamepadActive)) &&
+      _heldKeys.isEmpty &&
+      _hands.isEmpty;
+  bool get _canShift => _canPreviewGear && _motionIdle && !_gearNeedsCenter;
+
+  void _pickSpeed(_Speed speed) {
+    if (_canShift) {
+      _selectSpeed(speed);
+    } else if (_canPreviewGear) {
+      setState(() => _padPreview = speed);
+    }
+  }
+
+  void _selectSpeed(_Speed speed) {
     if (!_canShift || _overlay != _OverlayPanel.speed) return;
-    setState(() => _go2Speed = speed);
+    setState(() => _speed = speed);
     _openOverlay(null);
   }
 
@@ -177,14 +368,14 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       _openOverlay(null);
       return;
     }
-    if (!_canShift) return;
-    final current = _padPreview ?? _go2Speed;
+    if (!_canPreviewGear) return;
+    final current = _padPreview ?? _speed;
     if (button == GamepadButton.right) {
-      _selectGo2Speed(current);
+      _selectSpeed(current);
     } else if (button == GamepadButton.up || button == GamepadButton.down) {
       final next = current.index + (button == GamepadButton.up ? -1 : 1);
-      if (next >= 0 && next < _Go2Speed.values.length) {
-        setState(() => _padPreview = _Go2Speed.values[next]);
+      if (next >= 0 && next < _Speed.values.length) {
+        setState(() => _padPreview = _Speed.values[next]);
       }
     }
   }
@@ -231,7 +422,8 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       widget.device.supportsControl &&
       _status['dog'] == true &&
       _sameAttachment &&
-      (_liveChassis?.ready ?? true);
+      (_liveChassis?.ready ?? true) &&
+      _liveChassis?.monitorOnly != true;
   bool _allows(String name) =>
       _liveChassis?.allows(name) ??
       (_requestedChassis == null &&
@@ -247,13 +439,18 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     if (_allows('lowSpeed')) 'lowSpeed': '低速',
   };
   bool get _inputAvailable =>
-      !_stopRecovering && !_videoRecovering && !_panelBusy && !_working;
+      !_stopRecovering &&
+      !_videoRecovering &&
+      !_panelBusy &&
+      !_working &&
+      !_wheelCentering;
   bool get _motionIdle => _motionPointer == null && _stopping == null;
   bool get _talkIdle =>
       _talkPointer == null && !_micOpening && _micClosing == null;
   bool get _idle => _inputAvailable && _motionIdle && _talkIdle;
   bool get _canMove =>
       _inputAvailable &&
+      (!_wheel || _wheelReady) &&
       _motionIdle &&
       _movable &&
       _overlay == null &&
@@ -290,6 +487,8 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         onDone: () => _onGamepad(null),
       );
     }
+    _controlUpdates = widget.robot.controlUpdates;
+    _controlUpdates?.addListener(_controlChanged);
     _watch = Timer.periodic(const Duration(milliseconds: 400), (_) => _poll());
     WidgetsBinding.instance.addPostFrameCallback((_) => _poll());
   }
@@ -334,10 +533,12 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
   @override
   void didChangeMetrics() {
     // 旋转屏幕时旧触点不能在新布局继续发出动作。
+    _padReleaseEpoch = null;
     if (_holding) unawaited(_release());
   }
 
   void _interrupt() {
+    _dropWheel();
     _padPreview = null;
     _openResetWhenReady = false;
     _confirmReset = _siteChecked = false;
@@ -346,10 +547,13 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     _openNetworkWhenReady = false;
     if (widget.robot.consoleLayout &&
         (_overlay == _OverlayPanel.status ||
+            _overlay == _OverlayPanel.connection ||
             _overlay == _OverlayPanel.network)) {
       _overlay = null;
       _confirmNetwork = false;
     }
+    _invalidateNetworkRead();
+    _resetGains();
     _statusAge.stop();
     if (_holding) unawaited(_release());
   }
@@ -374,6 +578,10 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       next = {'error': _error(e)};
     } finally {
       _polling = false;
+      if (_pollQueued) {
+        _pollQueued = false;
+        scheduleMicrotask(_controlChanged);
+      }
     }
     if (!mounted || !_foreground || revision != _revision || _lock != null)
       return;
@@ -395,12 +603,25 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         _resetTransition = false;
         _resetNetwork = null;
       }
-      _liveChassis = RobotChassis.read(next);
-      if (!_hasGo2Gears ||
+      _liveChassis = RobotChassis.read(
+        next,
+        preference: widget.device.bodyPreference,
+      );
+      if (_wheel && _boardLatched) _wheelPostureBlocked = true;
+      // A normal status poll on another driver must not revoke its
+      // pending pad release. Invalidated sessions still clear all input.
+      if (!_bodyReady ||
+          changed ||
+          _stopRecovering ||
+          _videoRecovering ||
+          (_padReleaseEpoch != null && !_padResumeReady)) {
+        _dropWheel();
+      }
+      if (!_hasGears ||
           !_sameAttachment ||
           next['ready'] != true ||
           _boardLatched) {
-        _go2Speed = _Go2Speed.low;
+        _speed = _Speed.low;
         if (_overlay == _OverlayPanel.speed) _overlay = null;
       }
       // 原生视频控件挂载前可能仍返回上一会话的退出原因。
@@ -408,6 +629,10 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       if (next['ready'] == true) _sessionStarted = true;
       if (_sessionStarted && next.containsKey('ready') && _fault != null) {
         _lock ??= _fault;
+      } else if (_sessionStarted &&
+          _liveChassis?.isX1 == true &&
+          _liveChassis?.monitorOnly == true) {
+        _lock ??= 'X1 已切换为只读，请退出控制';
       } else if ((next['ready'] == true || next.containsKey('chassis')) &&
           !_sameAttachment) {
         _lock ??= '底盘已更换或重新连接，请确认设备后重新接管';
@@ -416,11 +641,20 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       }
       if (_stopRecovering) _notice = null;
       if (changed || _videoRecovering || wasRecovering) {
-        _notice = '画面已恢复，请松手后重新操作';
+        _notice = widget.robot.isDesktop ? null : '画面已恢复，请松手后重新操作';
         _confirmNetwork = false;
       }
-      if (_lock != null) _overlay = null;
+      // A monitor-only choice must not turn into a control transfer on recovery.
+      if (_lock != null ||
+          (_overlay == _OverlayPanel.connection &&
+              (_pickerMonitorOnly != _monitorOnlySwitch ||
+                  _actualLan != _localRoute))) {
+        _overlay = null;
+      }
       if (!_video) _modeKey = null;
+      if (_overlay == _OverlayPanel.volume && (changed || !_ready || !_video)) {
+        _resetGains();
+      }
       if (!_bodyConnected || !_bodyReceipts || !_boardLatched) {
         if (widget.robot.isDesktop && _overlay == _OverlayPanel.status) {
           _overlay = null;
@@ -451,6 +685,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     }
     // _release 在返回 Future 前同步取消续发并清除两侧摇杆。
     if (_ready && epoch is int) widget.robot.controlVideoEpoch = epoch;
+    _sampleGains();
     if (_openNetworkWhenReady && !_localRoute && _ready && _video && _idle) {
       _openNetworkWhenReady = false;
       // Carry only the request to view the dialog, never a network change.
@@ -464,47 +699,129 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         !_localRoute) {
       if (!_ready && _status['motionRenewing'] != true) {
         _desktopNetwork = null;
-        _networkAge.stop();
+        _invalidateNetworkRead();
       } else if (_ready &&
           (widget.robot.isDesktop || (_idle && _overlay == null)) &&
           _overlay != _OverlayPanel.network &&
           !_networkPending &&
+          !_working &&
+          (!_confirmNetwork || _dualUplink) &&
           _status['motionRenewing'] != true &&
-          (!_networkAge.isRunning ||
-              _networkAge.elapsed >= const Duration(seconds: 15))) {
+          _networkCooldown == null) {
         unawaited(_sampleDesktopNetwork(_revision));
       }
     }
+  }
+
+  void _invalidateNetworkRead() {
+    _networkEpoch++;
+    _uplinks = null;
+    _networkCooldown?.cancel();
+    _networkCooldown = null;
+    _routeTarget = null;
+    _routeChecks = 0;
+  }
+
+  int? _signalDbm(RobotNetwork? data, bool wifi) {
+    if (!_ready || data == null) return null;
+    if (!wifi) {
+      return data.cellularOnline == true && data.cellularGeneration != null
+          ? data.cellularRsrpDbm
+          : null;
+    }
+    final rssi = _status['wifiRssiDbm'];
+    return data.wifiConnected &&
+            data.wifiOnline == true &&
+            rssi is num &&
+            rssi >= -120 &&
+            rssi <= -1
+        ? rssi.round()
+        : null;
+  }
+
+  // Display bands only. RSSI and RSRP are different measurements.
+  Color _signalColor(int? dbm, bool wifi) {
+    if (dbm == null) return const Color(0xffa1a6ad);
+    if (dbm >= (wifi ? -62 : -90)) return const Color(0xff60ec9a);
+    if (dbm <= (wifi ? -72 : -110)) return const Color(0xffff8585);
+    return const Color(0xffffb45f);
+  }
+
+  // A preference ACK may precede the route change. Keep tracking the actual
+  // uplink across panel changes, without guessing it from the selected card.
+  void _recordUplink(RobotNetwork? sample, {bool? requestedWifi}) {
+    if (sample != null) _dualUplink = sample.dual;
+    _uplinks = _dualUplink ? sample : null;
+    if (requestedWifi != null && _dualUplink) {
+      _routeTarget = requestedWifi ? 'wifi' : 'cellular';
+      _routeChecks = 5;
+    } else if (_routeChecks > 0) {
+      _routeChecks--;
+    }
+    if (_routeChecks == 0 ||
+        sample != null &&
+            (!sample.dual ||
+                sample.network == _routeTarget ||
+                sample.preferredNetwork != _routeTarget ||
+                (sample.preferWifi
+                        ? sample.wifiOnline
+                        : sample.cellularOnline) ==
+                    false)) {
+      _routeTarget = null;
+      _routeChecks = 0;
+    }
+    _desktopNetwork = sample == null && _dualUplink
+        ? 'confirming'
+        : _routeTarget != null
+        ? 'switching'
+        : sample?.displayNetwork;
+    // The existing 400 ms status loop starts at most one passive request.
+    // Count from completion so a slow tunnel cannot create a request queue.
+    final delay = switch (sample) {
+      _ when _routeTarget != null => const Duration(milliseconds: 800),
+      _ when _dualUplink => const Duration(seconds: 2),
+      null => const Duration(seconds: 3),
+      _ when _overlay == _OverlayPanel.network => const Duration(seconds: 6),
+      _ => const Duration(seconds: 15),
+    };
+    _networkCooldown?.cancel();
+    _networkCooldown = Timer(delay, () => _networkCooldown = null);
   }
 
   // A read-only sample never opens a tool or brakes the robot. Do not let a
   // slow management request block the independent control / stop heartbeat.
   Future<void> _sampleDesktopNetwork(int revision) async {
     _networkPending = true;
-    _networkAge
-      ..reset()
-      ..start();
+    final epoch = _networkEpoch;
     RobotNetwork? sample;
     try {
       sample = await widget.robot.networkStatus();
     } catch (e) {
-      // A failed sample clears the label, not the control session.
+      // A missing sample cannot confirm a route or invalidate control.
       if (mounted && revision == _revision && _foreground && _exitIfExpired(e))
         return;
     } finally {
       _networkPending = false;
     }
-    if (mounted && revision != _revision) _networkAge.stop();
+    if (mounted && revision != _revision) _invalidateNetworkRead();
     if (mounted &&
         revision == _revision &&
         _ready &&
         !_localRoute &&
-        _networkAge.isRunning) {
+        _networkEpoch == epoch) {
       setState(() {
-        _desktopNetwork = sample?.displayNetwork;
+        _recordUplink(sample);
         if (_overlay == _OverlayPanel.network) {
-          _network = sample;
-          _confirmNetwork = false;
+          _networkStale = sample == null;
+          if (sample != null) {
+            if (_network?.preferredNetwork != sample.preferredNetwork)
+              _confirmNetwork = false;
+            _network = sample;
+            _networkNote = _routeTarget != null ? '正在确认当前出口' : null;
+          } else {
+            _confirmNetwork = false;
+            _networkNote = _network == null ? '正在重连上装，稍后自动刷新' : '正在重连，显示上次网络状态';
+          }
         }
       });
     }
@@ -529,17 +846,22 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     setState(() => _notice = message);
   }
 
-  static const _stickDeadZone = 0.05;
-  // 云端与直连都按 50 Hz 采样。实体杆的续报只用于判断输入是否仍有效。
-  static const _stickPeriod = Duration(milliseconds: 20);
+  static const _stickDeadZone = StickPosition.deadZone;
+  // 越疆 30 ms，其余 20 ms。实体杆的续报只用于判断输入是否仍有效。
+  Duration get _stickPeriod => Duration(milliseconds: _x1Wheel ? 30 : 20);
 
   _Direction get _combined {
-    double axis(double v) => v.abs() < _stickDeadZone ? 0 : v * 0.4;
+    final fullRange = _fullStickRange;
+    double axis(double v) => v.abs() < _stickDeadZone
+        ? 0
+        : fullRange
+        ? v
+        : v * 0.4;
     return (
       '摇杆控制中',
       Icons.gamepad_outlined,
       [
-        // SDK 轴序固定为平移、前后、转向、保留。左杆移动，右杆转向。
+        // 左杆横移和前后，右杆转向。SDK 轴序为右移、前进、右转、保留。
         axis(_positions[0].dx),
         axis(_positions[0].dy),
         axis(_positions[1].dx),
@@ -548,42 +870,134 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     );
   }
 
+  // Missing input is not evidence of a deflected stick. Only remind on
+  // continuous, fresh deflection that cannot resume the previous gesture.
+  // These timers never activate input, acknowledge a stop, or send a command.
+  void _clearCenterReminder() {
+    _centerSampleTimeout?.cancel();
+    _centerReminder?.cancel();
+    _centerReminder = null;
+    if (mounted && _showCenterReminder) {
+      setState(() => _showCenterReminder = false);
+    }
+  }
+
   void _onGamepad(GamepadSample? sample) {
     if (!mounted) return;
-    final centered =
-        sample != null &&
-        sample.left.dx.abs() < _stickDeadZone &&
-        sample.left.dy.abs() < _stickDeadZone &&
-        sample.turn.abs() < _stickDeadZone;
-    if (sample == null || centered) {
-      _gamepadArmed = centered;
-      if (_gamepadActive) unawaited(_releaseMotion());
+    _consumeGamepad(sample);
+    if (sample == null ||
+        _padReleaseEpoch != null ||
+        _gamepadArmed ||
+        _gamepadActive ||
+        !_foreground ||
+        !_hasGears ||
+        _boardLatched ||
+        _lock != null ||
+        _leaving) {
+      _clearCenterReminder();
       return;
     }
+    _centerSampleTimeout?.cancel();
+    _centerSampleTimeout = Timer(
+      const Duration(milliseconds: 250),
+      _clearCenterReminder,
+    );
+    _centerReminder ??= Timer(const Duration(milliseconds: 500), () {
+      if (mounted && _foreground && !_gamepadArmed && !_gamepadActive) {
+        setState(() => _showCenterReminder = true);
+      }
+    });
+  }
 
-    // Only a new deflection from neutral can take ownership. A stick held
-    // through touch control, an overlay or lost video must not restart motion.
-    final start = !_gamepadActive;
-    final armed = _gamepadArmed;
-    _gamepadArmed = false;
-    if (!(_foreground && _movable && _inputAvailable) ||
-        _editing ||
-        _overlay != null ||
-        _pane != _Pane.pad ||
-        !(ModalRoute.of(context)?.isCurrent ?? false)) {
-      if (_gamepadActive) unawaited(_releaseMotion());
-      return;
-    }
-    if (start && (!armed || !_canMove)) return;
+  bool get _padResumeReady =>
+      widget.robot.isPhoneConsole &&
+      _foreground &&
+      _bodyReceipts &&
+      (_wheelReady ||
+          (_status['padStopResume'] == true &&
+              _liveChassis?.generation.isNotEmpty == true &&
+              (_genisomGears ||
+                  (_liveChassis?.isGo2 == true &&
+                      _liveChassis!.go2SpeedLevels)) &&
+              _allows('stop') &&
+              _allows('emergency'))) &&
+      _wheelPending == null &&
+      _movable &&
+      _inputAvailable &&
+      !_editing &&
+      _overlay == null &&
+      _pane == _Pane.pad &&
+      (ModalRoute.of(context)?.isCurrent ?? false);
+
+  void _watchGamepad() {
     _gamepadTimeout?.cancel();
     _gamepadTimeout = Timer(
       const Duration(milliseconds: 250),
       () => _onGamepad(null),
     );
-    final right = Offset(sample.turn, 0);
-    if (!start && _positions[0] == sample.left && _positions[1] == right)
+  }
+
+  void _consumeGamepad(GamepadSample? sample) {
+    final centered = sample != null && sample.centered;
+    // No sample yet is an idle controller, not an interrupted gesture.
+    final gearWasBlocked = _gearNeedsCenter;
+    if (sample != null) _gearNeedsCenter = !centered;
+    if (sample == null || centered) {
+      _gamepadTimeout?.cancel();
+      if (sample == null || _stopping == null) _padReleaseEpoch = null;
+      final refresh =
+          _hasGears &&
+          !_gamepadActive &&
+          (_gamepadArmed != centered || gearWasBlocked != _gearNeedsCenter);
+      _gamepadArmed = centered;
+      if (refresh) setState(() {});
+      if (_gamepadActive) {
+        unawaited(_releaseMotion(padNeutral: centered && _padResumeReady));
+      }
+      if (centered && _wheelPending != null) unawaited(_confirmWheelCenter());
       return;
-    _positions[0] = sample.left;
+    }
+
+    // A fresh push during a normal release can continue across its own
+    // receipt. The axes are read only from a subsequent live sample.
+    final start = !_gamepadActive;
+    final afterRelease = _padReleaseEpoch == _videoEpoch && _padResumeReady;
+    final armed = _gamepadArmed || afterRelease;
+    _gamepadArmed = false;
+    if (afterRelease && _stopping != null) {
+      _watchGamepad();
+      return;
+    }
+    _padReleaseEpoch = null;
+    if (_overlay == _OverlayPanel.speed && !gearWasBlocked) setState(() {});
+    if (!(_foreground && _movable && _inputAvailable) ||
+        _editing ||
+        (_overlay != null && !(_overlay == _OverlayPanel.speed && !start)) ||
+        _pane != _Pane.pad ||
+        !(ModalRoute.of(context)?.isCurrent ?? false)) {
+      if (_gamepadActive) unawaited(_releaseMotion());
+      return;
+    }
+    if (start && (!armed || !_canMove)) {
+      // Other blocked inputs still need a new neutral edge.
+      if (_hasGears && armed) setState(() {});
+      if (_wheel &&
+          _idle &&
+          _bodyReady &&
+          _wheelPending == null &&
+          armed &&
+          !_wheelReady) {
+        _message('请先按 $_wheelKeys，再推摇杆');
+      }
+      return;
+    }
+    _watchGamepad();
+    final left = _fullStickRange
+        ? sample.left
+        : sample.left / math.max(1.0, sample.left.distance);
+    final right = Offset(sample.turn, 0);
+    if (!start && _positions[0] == left && _positions[1] == right) return;
+    _positions[0] = left;
     _positions[1] = right;
     if (start) {
       _gamepadActive = true;
@@ -605,7 +1019,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       final direction = _directions[_directionsByKey[key]!];
       labels.add(direction.$1);
       for (var i = 0; i < axes.length; i++) {
-        axes[i] += direction.$3[i];
+        axes[i] += _fullStickRange ? direction.$3[i].sign : direction.$3[i];
       }
     }
     final motion = (
@@ -666,13 +1080,17 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     Duration period = const Duration(milliseconds: 100),
   }) {
     if (!_canMove) return;
+    _padReleaseEpoch = null;
     final epoch = _videoEpoch;
     setState(() {
       _notice = null;
       _motionPointer = pointer;
       _motion = motion;
     });
-    final gear = _hasGo2Gears ? _go2Speed : null;
+    final gear = _hasGears ? _speed : null;
+    final wheel = _x1Wheel;
+    final genisom = _genisomGears;
+    final scaleLocally = genisom || (_x1Gears && !wheel);
     _inputAge
       ..reset()
       ..start();
@@ -687,7 +1105,8 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         await _release();
         return;
       }
-      final axes = _motion!.$3;
+      final raw = _motion!.$3;
+      final axes = scaleLocally ? gear!.scaledAxes(raw, genisom: genisom) : raw;
       final idle = axes.every((x) => x == 0);
       // 回中或松开最后一个偏移的摇杆时，停止请求不能被尚未返回的运动请求挡住。
       if (braking || (sending && !idle)) return;
@@ -704,7 +1123,9 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
           await _stopMotion();
         } else {
           _motionStarted = true;
-          if (gear != null) {
+          if (wheel) {
+            await widget.robot.moveX1(axes, gear!.stickPercent);
+          } else if (gear != null && !scaleLocally) {
             await widget.robot.moveGo2(axes, gear.name);
           } else {
             await widget.robot.move(axes);
@@ -713,8 +1134,20 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       } catch (e) {
         if (_exitIfExpired(e)) return;
         if (_motionPointer == pointer && epoch == _videoEpoch) {
+          final message = _error(e);
           await _release();
-          _message(_error(e), epoch: epoch);
+          // Interrupted input is already disarmed. A stale notice must not
+          // outlive the release or cover a new direction or a real failure.
+          if (widget.robot.isDesktop &&
+              const {
+                '云端运动指令已过期，请松开后重新操作',
+                '方向输入已超时，请松开后重按',
+                '操作已过期，请松开后重按',
+                '正在确认停车，请松开后重按',
+                '运动输入已过期',
+              }.contains(message))
+            return;
+          _message(message, epoch: epoch);
         }
       } finally {
         if (idle) {
@@ -812,7 +1245,8 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _releaseMotion({bool brake = false}) {
+  Future<void> _releaseMotion({bool brake = false, bool padNeutral = false}) {
+    _padReleaseEpoch = null;
     _gamepadTimeout?.cancel();
     _gamepadActive = false;
     final moving = _motionStarted;
@@ -831,6 +1265,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     if (!brake && (!moving || _stopRecovering || _videoRecovering)) {
       return Future.value();
     }
+    if (padNeutral && moving && !brake) _padReleaseEpoch = _videoEpoch;
     return _stopMotion(brake: brake);
   }
 
@@ -844,8 +1279,17 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     if (_upperOnly) return;
     try {
       await widget.robot.stop().timeout(const Duration(seconds: 3));
+      if (_padReleaseEpoch != null) {
+        if (mounted && _padReleaseEpoch == _videoEpoch && _padResumeReady) {
+          widget.robot.discardQueuedStickMotion();
+          if (!_gearNeedsCenter) _padReleaseEpoch = null;
+        } else {
+          _padReleaseEpoch = null;
+        }
+      }
       if (brake) _message('已发送停止请求');
     } catch (e) {
+      _padReleaseEpoch = null;
       if (_exitIfExpired(e) || !mounted || _lock != null) return;
       if (_holding) unawaited(_release());
       if (await _checkStopRecovery()) return;
@@ -879,12 +1323,14 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     if (_upperOnly) return;
     // 等待停车回执期间仍可急停。中断退出，保留当前会话供用户核对结果。
     if (_closing) return;
+    _dropWheel();
+    _resetRejection = null;
     _revision++;
     _resetNetwork = _localRoute
         ? _status['network'] as String?
         : _desktopNetwork;
     _resetTransition = widget.robot.isDesktop;
-    _networkAge.stop();
+    _invalidateNetworkRead();
     final request = ++_emergencyRequest;
     final inPlace =
         _lock == null &&
@@ -1003,7 +1449,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
           if (_status['power'] != null) 'power': _status['power'],
         };
         _liveChassis = null;
-        _go2Speed = _Go2Speed.low;
+        _speed = _Speed.low;
         _stay = false;
         _network = null;
         _confirmNetwork = false;
@@ -1062,7 +1508,10 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       _idle &&
       _ready;
 
-  Future<void> _changeControlMode({bool showNetwork = false}) async {
+  Future<void> _changeControlMode({
+    bool showNetwork = false,
+    bool? peerAuto,
+  }) async {
     if (!_canChangeMode) return;
     final local = !_localRoute;
     final monitor = _monitorOnlySwitch;
@@ -1088,6 +1537,9 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         monitorOnly: monitor,
       );
       if (!current()) return;
+      if (!local && peerAuto != null) {
+        widget.robot.selectPeerVideo(widget.device.sn, peerAuto);
+      }
       await _leave(
         nextMode: local,
         monitorOnly: monitor,
@@ -1201,9 +1653,14 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         );
       }
     }
+    _controlUpdates?.removeListener(_controlChanged);
     _watch.cancel();
+    _gainCooldown?.cancel();
+    _networkCooldown?.cancel();
     _repeat?.cancel();
     _gamepadTimeout?.cancel();
+    _centerReminder?.cancel();
+    _centerSampleTimeout?.cancel();
     unawaited(_padKeySubscription?.cancel());
     unawaited(_gamepadSubscription?.cancel());
     _motionPointer = _talkPointer = null;
@@ -1223,13 +1680,19 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       return;
     }
     if (_panelBusy || _working) return;
-    if (next != null) {
-      if (!_idle || !_foreground || _lock != null) return;
+    if (next == _OverlayPanel.connection) {
+      // The existing monitor-only recovery path also works with no live video.
+      if (!_canChangeMode || _actualLan != _localRoute) return;
+      _pickerMonitorOnly = _monitorOnlySwitch;
+    } else if (next != null) {
+      final allowed = next == _OverlayPanel.speed ? _canPreviewGear : _idle;
+      if (!allowed || !_foreground || _lock != null) return;
       if (next != _OverlayPanel.status && !_ready) return;
       if (next != _OverlayPanel.status &&
           next != _OverlayPanel.network &&
           next != _OverlayPanel.layout &&
           next != _OverlayPanel.camera &&
+          next != _OverlayPanel.joysticks &&
           next != _OverlayPanel.keys &&
           !_video)
         return;
@@ -1237,18 +1700,26 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     _modeKey = null;
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
+      _padReleaseEpoch = null;
       _notice = null;
       _confirmReset = _siteChecked = false;
       _padPreview = null;
       _overlay = next;
-      _gainDraft.clear();
+      _obstacleRequest++;
+      _obstacleBusy = false;
+      _obstacleOpen = _obstacleAvailable = null;
+      _obstacleNote = null;
+      _resetGains();
       _confirmNetwork = false;
       _lamp = null;
       _network = null;
       _networkNote = null;
+      _networkStale = false;
     });
     if (next == _OverlayPanel.network && !_localRoute) _refreshNetworkDialog();
     if (next == _OverlayPanel.lights) unawaited(_changeLights());
+    if (next == _OverlayPanel.volume) _sampleGains();
+    if (next == _OverlayPanel.obstacle) unawaited(_changeObstacle());
     if (!widget.robot.consoleLayout &&
         next == _OverlayPanel.status &&
         !_boardLatched &&
@@ -1256,14 +1727,114 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       unawaited(_readNetwork());
   }
 
-  void _draftGain(String name, double? value) {
-    setState(() {
-      if (value == null) {
-        _gainDraft.remove(name);
-      } else {
-        _gainDraft[name] = value;
-      }
+  // Poll only while this panel is visible. A status read must never take
+  // the interaction lock, write a setting or interrupt movement.
+  bool get _gainPanelLive =>
+      mounted &&
+      _overlay == _OverlayPanel.volume &&
+      _ready &&
+      _video &&
+      _hasTools;
+
+  void _resetGains() {
+    _gainView++;
+    _gainCooldown?.cancel();
+    _gainCooldown = null;
+    _gainRead = null;
+    _speakerGain = _gainDraft = null;
+    _gainMessage = null;
+    _gainUnavailable = false;
+  }
+
+  bool get _gainLoading => _speakerGain == null && !_gainUnavailable;
+
+  void _sampleGains({double? expected, bool failed = false}) {
+    if (!_gainPanelLive || !_idle || _gainRead != null || _gainCooldown != null)
+      return;
+    final view = _gainView;
+    _gainRead = _readGains(view, expected, failed).whenComplete(() {
+      if (mounted && view == _gainView) _gainRead = null;
     });
+  }
+
+  Future<void> _readGains(int view, double? expected, bool failed) async {
+    bool current() => view == _gainView && _gainPanelLive;
+    try {
+      final observed = await widget.robot.robotVolumePercent();
+      if (!current()) return;
+      setState(() {
+        _gainUnavailable = false;
+        final mismatch = expected != null && observed != expected;
+        _gainMessage = failed
+            ? '设置未完成'
+            : mismatch
+            ? '以当前读数为准'
+            : null;
+        _speakerGain = observed;
+        if (_gainDraft == observed) _gainDraft = null;
+      });
+    } catch (e) {
+      if (!current() || _exitIfExpired(e)) return;
+      setState(() {
+        _gainUnavailable = true;
+        _gainMessage = expected == null ? null : '上装未确认';
+        _speakerGain = null;
+      });
+    } finally {
+      if (current()) {
+        _gainCooldown = Timer(
+          _gainUnavailable
+              ? const Duration(seconds: 3)
+              : const Duration(milliseconds: 850),
+          () => _gainCooldown = null,
+        );
+      }
+    }
+  }
+
+  void _draftGain(double value) {
+    if (!_gainPanelLive || !_idle || _gainLoading) return;
+    setState(() {
+      _gainMessage = null;
+      _gainDraft = value == _speakerGain ? null : value;
+    });
+  }
+
+  Future<void> _applyGain(double gain) async {
+    if (!_gainPanelLive || !_idle || _speakerGain == null) return;
+    final view = ++_gainView;
+    final pending = _gainRead;
+    _gainRead = null;
+    _gainCooldown?.cancel();
+    _gainCooldown = null;
+    bool current() => view == _gainView && _gainPanelLive;
+    setState(() {
+      _working = true;
+      _gainMessage = '正在应用';
+    });
+    var sent = false;
+    final percent = gain.round();
+    try {
+      // LAN tools share a single auxiliary socket slot. A cloud read can
+      // finish independently, but its pre-write result is now obsolete.
+      if (_localRoute && pending != null) await pending;
+      if (!current()) return;
+      await widget.robot.setRobotVolumePercent(percent);
+      sent = true;
+    } catch (e) {
+      if (current() && !_exitIfExpired(e)) _message(_error(e));
+    } finally {
+      if (mounted) setState(() => _working = false);
+      if (current()) {
+        setState(() {
+          if (sent) _gainDraft = null;
+          _gainMessage = '正在核对';
+          _gainUnavailable = false;
+          _speakerGain = null;
+        });
+        _sampleGains(expected: percent.toDouble(), failed: !sent);
+      }
+    }
   }
 
   void _panelStatus(bool busy) {
@@ -1272,6 +1843,47 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
 
   void _panelError(RobotException e) {
     if (!_exitIfExpired(e)) _message(e.message);
+  }
+
+  Future<void> _changeObstacle([bool? target]) async {
+    if (!_showObstacle ||
+        !_idle ||
+        !_bodyReady ||
+        _obstacleBusy ||
+        _overlay != _OverlayPanel.obstacle ||
+        (target != null && (_obstacleOpen == null || _obstacleOpen == target)))
+      return;
+    final request = ++_obstacleRequest;
+    final epoch = _videoEpoch;
+    bool current() =>
+        mounted &&
+        _foreground &&
+        request == _obstacleRequest &&
+        epoch == _videoEpoch &&
+        _bodyReady &&
+        _showObstacle &&
+        _overlay == _OverlayPanel.obstacle;
+    setState(() {
+      _obstacleBusy = true;
+      _obstacleOpen = _obstacleAvailable = null;
+      _obstacleNote = null;
+    });
+    try {
+      final state = await widget.robot.x1Obstacle(
+        widget.device.sn,
+        open: target,
+      );
+      if (!current()) return;
+      _obstacleOpen = state.open;
+      _obstacleAvailable = state.available;
+      if (target != null && state.open != target)
+        _obstacleNote = '设置未生效，已显示机身回读结果';
+    } catch (e) {
+      if (current() && !_exitIfExpired(e)) _obstacleNote = '未读到机身开关，请检查避障服务后刷新';
+    } finally {
+      if (mounted && request == _obstacleRequest)
+        setState(() => _obstacleBusy = false);
+    }
   }
 
   Future<void> _changeLights([String? name]) async {
@@ -1296,11 +1908,31 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     }
   }
 
+  void _chooseUplink(bool wifi) {
+    final current = _uplinks;
+    if (current == null ||
+        !current.dual ||
+        _localRoute ||
+        !widget.robot.networkAdmin ||
+        _overlay != null ||
+        _holding ||
+        _bodyPending != null ||
+        _boardLatched ||
+        _inputInterrupted ||
+        !_ready ||
+        !_idle ||
+        !_video ||
+        (wifi ? current.wifiOnline : current.cellularOnline) != true ||
+        current.preferWifi == wifi)
+      return;
+    unawaited(_readNetwork(wifi: wifi, toolbar: true));
+  }
+
   void _selectNetwork(bool wifi) {
     if (_overlay != _OverlayPanel.network || _network == null || _working)
       return;
     setState(() {
-      _confirmNetwork = wifi != _network!.wifi;
+      _confirmNetwork = wifi != _network!.preferWifi;
       _networkNote = null;
     });
   }
@@ -1315,13 +1947,13 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         _inputInterrupted)
       return;
     final status = _network;
-    if (status == null || !status.ready || status.wifi && !status.cellular)
+    if (status == null || _networkStale || !status.ready || !status.canChange)
       return;
     if (!_confirmNetwork) {
       setState(() => _confirmNetwork = true);
       return;
     }
-    unawaited(_readNetwork(wifi: !status.wifi));
+    unawaited(_readNetwork(wifi: !status.preferWifi));
   }
 
   bool get _networkPanelVisible => widget.robot.consoleLayout
@@ -1336,23 +1968,30 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         !_networkPanelVisible)
       return;
     setState(() {
-      _network = null;
+      if (_network?.dual != true) _network = null;
       _networkNote = null;
       _confirmNetwork = false;
     });
     unawaited(_sampleDesktopNetwork(_revision));
   }
 
-  Future<void> _readNetwork({bool? wifi}) async {
+  Future<void> _readNetwork({bool? wifi, bool toolbar = false}) async {
     if (_localRoute) return;
+    bool currentView() => toolbar ? _overlay == null : _networkPanelVisible;
     final revision = _revision;
-    if (!_ready || !_idle || !_video || _confirmReset || !_networkPanelVisible)
-      return;
+    if (!_ready || !_idle || !_video || _confirmReset || !currentView()) return;
     setState(() {
       _working = true;
+      _toolbarSwitch = toolbar;
+      if (toolbar) {
+        // An earlier passive read must not overwrite the switch ACK.
+        _networkEpoch++;
+        _networkCooldown?.cancel();
+        _networkCooldown = null;
+      }
       _confirmNetwork = false;
       _notice = wifi == null ? '正在获取网络状态' : '正在停车并切换网络';
-      _network = null;
+      if (_network?.dual != true) _network = null;
     });
     try {
       if (wifi != null) {
@@ -1362,7 +2001,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
             !_ready ||
             !_video ||
             revision != _revision ||
-            !_networkPanelVisible ||
+            !currentView() ||
             _boardLatched ||
             _inputInterrupted ||
             _bodyPending != null)
@@ -1375,15 +2014,17 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
           !_foreground ||
           _lock != null ||
           revision != _revision ||
-          !_networkPanelVisible)
+          !currentView())
         return;
-      _network = state;
+      if (!toolbar) _network = state;
+      _networkStale = false;
       if (widget.robot.consoleLayout) {
-        _desktopNetwork = state.displayNetwork;
-        _networkAge
-          ..reset()
-          ..start();
-        _networkNote = wifi == true ? '已恢复 Wi-Fi 优先' : '已切换到蜂窝网络';
+        _recordUplink(state, requestedWifi: wifi);
+        _networkNote = state.dual
+            ? (_routeTarget == null ? '首选网络已保存' : '首选网络已保存，正在确认当前出口')
+            : wifi == true
+            ? '已恢复 Wi-Fi 优先'
+            : '已切换到蜂窝网络';
         _notice = null;
       } else {
         _notice = wifi == null ? null : '已切换到${state.label}';
@@ -1392,12 +2033,12 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       if (!_exitIfExpired(e) &&
           mounted &&
           revision == _revision &&
-          _networkPanelVisible) {
+          currentView()) {
         if (widget.robot.consoleLayout) {
-          _networkNote = _error(e);
-          _desktopNetwork = null;
-          _networkAge.stop();
-          _notice = null;
+          _networkStale = _network?.dual == true;
+          _networkNote = _networkStale ? '切换待确认，显示上次状态并自动刷新' : _error(e);
+          _recordUplink(null, requestedWifi: wifi);
+          _notice = toolbar ? _error(e) : null;
         } else {
           _message(_error(e));
         }
@@ -1407,6 +2048,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
         setState(() {
           if (_lock != null) _overlay = null;
           _working = false;
+          _toolbarSwitch = false;
         });
     }
   }
@@ -1475,6 +2117,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     // Focus changes invalidate input, not the receipt for this request.
     // Only the same SDK lease with an explicit reset + neutral ACK may rearm.
     var acknowledged = false;
+    _resetRejection = null;
     try {
       await widget.robot
           .resetEmergency(widget.device.sn, confirmed: true)
@@ -1498,6 +2141,11 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       acknowledged = inPlace;
     } catch (e) {
       if (_exitIfExpired(e)) return;
+      if (current() &&
+          e is RobotException &&
+          e.message.startsWith('上装拒绝解除急停')) {
+        _resetRejection = e.message;
+      }
     }
     if (!current()) return;
     Map<String, dynamic>? next;
@@ -1525,7 +2173,7 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
           next['dog'] == true &&
           next['video'] == true) {
         _needsReset = _canRenewForReset = _resetUnconfirmed = false;
-        _notice = '上装已确认解除急停，请重新按键操作';
+        _notice = _wheel ? '上装已确认解除急停，请按 $_wheelKeys' : '上装已确认解除急停，请重新按键操作';
         _acceptStatus(next);
         return;
       }
@@ -1575,6 +2223,13 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     }.contains(name);
     final checked = posture && _bodyReceipts;
     if (posture && (!_bodyReady || !_allows(name))) return;
+    final wheelPosture =
+        _wheel && const {'stand', 'move', 'lie'}.contains(name);
+    if (wheelPosture) {
+      _wheelPostureBlocked = true;
+      _dropWheel();
+    }
+    final revision = _wheelRevision;
     FocusScope.of(context).unfocus();
     setState(() {
       _working = true;
@@ -1589,15 +2244,27 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
       if (!mounted || epoch != _videoEpoch || !_video) return;
       if (_lock != null || _leaving) return;
       if (name == 'speak' && _text.text.trim() == value) _text.clear();
-      if (name == 'micGain' || name == 'speakerGain') {
-        _gains[name] = double.parse(value);
-      }
       if (name == 'stay' || name == 'move') _stay = name == 'stay';
       _pane = _Pane.pad;
+      if (wheelPosture) {
+        if (revision != _wheelRevision || !_bodyReady || !_foreground) return;
+        if (name == 'lie') {
+          _message('趴下已受理');
+        } else {
+          _wheelPending = label;
+          _message('$label已受理');
+          await _confirmWheelCenter();
+        }
+        return;
+      }
       _message(checked ? '上装已提交$label指令，请核实姿态' : '已发送$label请求');
     } catch (e) {
-      _gains.remove(name);
-      if (!_exitIfExpired(e)) _message(_error(e), epoch: epoch);
+      if (!_exitIfExpired(e)) {
+        _message(
+          wheelPosture ? '$label · ${_error(e)}' : _error(e),
+          epoch: epoch,
+        );
+      }
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -1645,6 +2312,20 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     }
   }
 
+  String get _motionHint {
+    final motion = _motion!;
+    if (!_fullStickRange) return motion.$1;
+    // The cloud socket confirms stops, not physical execution of a move.
+    final axes = motion.$3;
+    return [
+      _gamepadActive ? '手柄输入' : '方向输入',
+      '${_speed.stickPercent}%',
+      if (axes[1] != 0) axes[1] > 0 ? '前进' : '后退',
+      if (axes[0] != 0) axes[0] > 0 ? '右移' : '左移',
+      if (axes[2] != 0) axes[2] > 0 ? '右转' : '左转',
+    ].join(' · ');
+  }
+
   String get _hint {
     if (_leaving) return '正在释放控制权';
     if (_lock != null) return _lock!;
@@ -1652,30 +2333,51 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
     if (_bodyPending != null) return _bodyPending!;
     if (_resetTransition && !_ready) return '正在核对控制权限';
     if (!_ready) return '正在等待控制连接';
-    if (_videoRecovering) return '画面中断，正在重连，请松手';
-    if (_stopRecovering) return '正在恢复停车确认，请松手，恢复后重新按下';
+    if (_videoRecovering)
+      return widget.robot.isDesktop ? '画面中断，正在重连' : '画面中断，正在重连，请松手';
+    if (_stopRecovering && _status['brakedAwaitNeutral'] == true) {
+      return '停车指令已受理，等待摇杆回中确认';
+    }
+    if (_stopRecovering)
+      return widget.robot.isDesktop ? '正在恢复停车确认' : '正在恢复停车确认，请松手，恢复后重新按下';
     if (widget.robot.isDesktop && !_streamLive) {
       return _sawPrimary ? '主画面离线，运动已暂停' : '等待主画面';
     }
     if (!_video || _inputInterrupted)
-      return widget.robot.isDesktop ? '请松手后重新操作' : '等待实时画面，运动已禁用';
+      return widget.robot.isDesktop ? '正在恢复控制' : '等待实时画面，运动已禁用';
     if (_holding) {
       return [
-        if (_motion != null) _motion!.$1,
+        if (_motion != null) _motionHint,
         if (_talkPointer != null) _speaking ? '对讲中，松开结束' : '正在开启麦克风',
       ].join(' · ');
     }
     if (_upperOnly) return _notice ?? '仅上装 · 运动已禁用';
-    if (_liveChassis case final chassis? when !chassis.ready) {
+    if (_liveChassis case final chassis?
+        when !chassis.ready || chassis.monitorOnly) {
       return '${chassis.label} · ${chassis.stateLabel}，运动已禁用';
     }
-    if (_boardLatched && _resetUnconfirmed) return '解除未确认，运动已禁用，请核实后重试';
+    if (_boardLatched && _resetUnconfirmed) {
+      return _resetRejection == null
+          ? '解除未确认，运动已禁用，请核实后重试'
+          : '$_resetRejection，运动已禁用';
+    }
     if (_boardLatched)
       return _status['emergencyLatched'] == true ? '设备已急停' : '急停锁定，待现场确认';
     if (_status['controlRoute'] == 'lanPending') return '正在确认局域网运动直连';
     if (!_bodyReady) return '运动通道未就绪';
     if (!_movable) return '当前机身不支持摇杆';
+    if (_showCenterReminder &&
+        _hasGears &&
+        (_wheelReady || !_wheel || _wheelPending != null) &&
+        !_gamepadActive &&
+        _gamepadSubscription != null &&
+        !_gamepadArmed &&
+        !_working &&
+        _overlay == null) {
+      return _stopping != null ? '正在确认停车，请松开摇杆' : '请将摇杆回中后再推';
+    }
     if (_notice != null) return _notice!;
+    if (_wheel) return '';
     return widget.compact ? '按住方向键操作，松开停止' : '';
   }
 
@@ -1748,19 +2450,10 @@ class _ControlPageState extends State<ControlPage> with WidgetsBindingObserver {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Text(
-                widget.device.displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
+              _controlDeviceText(fontSize: 16, color: Colors.white),
               if (MediaQuery.textScalerOf(context).scale(16) <= 22)
                 Text(
-                  '${widget.robot.demo ? '离线演示' : '独占控制'}  ·  ${widget.device.sn}',
+                  widget.robot.demo ? '离线演示' : '独占控制',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: _muted, fontSize: 11),

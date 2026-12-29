@@ -5,6 +5,8 @@ import 'package:d1_partner/src/control.dart';
 import 'package:d1_partner/src/official/monitor_wall.dart';
 import 'package:d1_partner/src/official/desktop_style.dart';
 import 'package:d1_partner/src/official/control/key_hint.dart';
+import 'package:d1_partner/src/official/control/floating_joystick.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:d1_partner/src/robot.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
@@ -12,6 +14,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _Desktop extends RobotSdk {
+  Completer<bool>? approval;
+  @override
+  Widget? prepareControlPicture(String sn) =>
+      approval == null ? null : Text('preview:$sn');
+  @override
+  void cancelControlPicture() {
+    if (approval != null) events.add('cancel-preview');
+  }
+
+  @override
+  Future<bool> hasChassisAccess(RobotDevice device) =>
+      approval?.future ?? super.hasChassisAccess(device);
+
   @override
   bool get isDesktop => true;
   @override
@@ -22,6 +37,7 @@ class _Desktop extends RobotSdk {
   bool video = true, dual = false;
   bool failMicOff = false, failEmergency = false;
   Completer<void>? resetResponse;
+  String? postureError, resetError;
   bool checkedBody = false,
       latched = false,
       rejectReset = false,
@@ -29,6 +45,7 @@ class _Desktop extends RobotSdk {
   @override
   Future<void> checkedPosture(String sn, String name) async {
     events.add('checked:$name');
+    if (postureError != null) throw RobotException(postureError!);
     if (latched) throw const RobotException('急停锁定');
   }
 
@@ -37,6 +54,7 @@ class _Desktop extends RobotSdk {
     expect(confirmed, isTrue);
     expect(sn, 'DEMO-D1-01');
     events.add('reset');
+    if (resetError != null) throw RobotException(resetError!);
     if (rejectReset) throw const RobotException('超时');
     await resetResponse?.future;
     latched = false;
@@ -48,6 +66,14 @@ class _Desktop extends RobotSdk {
   Completer<void>? openMic, closeMic, stopReply;
   int? count;
   bool go2 = false, detached = false, lateDog = false;
+  Map<String, dynamic>? x1;
+  final x1Ratios = <int>[];
+  @override
+  Future<void> moveX1(List<double> axes, int ratio) async {
+    motions.add(axes);
+    x1Ratios.add(ratio);
+  }
+
   Map<String, dynamic> metrics = {};
   static const go2Chassis = {
     'driver': 'unitree_go2',
@@ -65,6 +91,16 @@ class _Desktop extends RobotSdk {
 
   @override
   Future<List<RobotDevice>> devices() async {
+    if (x1 != null)
+      return [
+        RobotDevice(
+          sn: 'DEMO-D1-01',
+          name: '测试 X1',
+          online: true,
+          dog: !lan || x1!['readOnly'] != true,
+          capabilities: {'control': true, 'chassis': x1, 'bodyPresent': true},
+        ),
+      ];
     if (detached)
       return const [
         RobotDevice(
@@ -103,6 +139,7 @@ class _Desktop extends RobotSdk {
   Future<Map<String, dynamic>> status() async => {
     if (detached) 'ready': true else ...await super.status(),
     if (go2) 'chassis': go2Chassis,
+    if (x1 != null) 'chassis': x1,
     'video': video,
     'bodyReceipts': checkedBody,
     if (lan) 'localTools': true,
@@ -125,7 +162,14 @@ class _Desktop extends RobotSdk {
   };
 
   @override
-  Future<void> move(List<double> axes) async => motions.add(axes);
+  Future<void> move(List<double> axes) async {
+    motions.add(axes);
+    final failure = nextMotionError;
+    nextMotionError = null;
+    if (failure != null) throw RobotException(failure);
+  }
+
+  String? nextMotionError;
   @override
   Future<void> camera(String mode) async {
     events.add('camera:$mode');
@@ -133,8 +177,30 @@ class _Desktop extends RobotSdk {
   }
 
   @override
-  Future<void> action(String name, [String value = '']) async =>
-      events.add(name);
+  Future<void> action(String name, [String value = '']) async {
+    events.add(name);
+    if (boardGains != null && boardGains!.containsKey(name)) {
+      boardGains![name] = double.parse(value);
+    }
+    await super.action(name, value);
+  }
+
+  Map<String, double>? boardGains;
+  Completer<double>? nextRead;
+  int gainReads = 0;
+  bool noGains = false;
+  @override
+  Future<double> robotVolume() async {
+    gainReads++;
+    final delayed = nextRead;
+    nextRead = null;
+    if (delayed != null) return delayed.future;
+    if (noGains) throw const RobotException('未支持');
+    return boardGains == null
+        ? super.robotVolume()
+        : boardGains!['speakerGain']!;
+  }
+
   @override
   Future<void> stop() async {
     events.add('stop');
@@ -247,12 +313,14 @@ Future<_PadConsole> _openPad(
   WidgetTester t, {
   bool lan = false,
   bool go2 = false,
+  Map<String, dynamic>? x1,
 }) async {
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = const Size(920, 412);
   addTearDown(t.view.reset);
   final r = _PadConsole()
     ..lan = lan
+    ..x1 = x1
     ..go2 = go2;
   await t.pumpWidget(PartnerApp(robot: r));
   for (final key in ['login-submit', 'monitor-DEMO-D1-01']) {
@@ -262,13 +330,786 @@ Future<_PadConsole> _openPad(
   expect(r.sticks.hasListener, isTrue);
   expect(r.keys.hasListener, isTrue);
   addTearDown(r.keys.close);
+  if (x1 != null) {
+    expect(r.events, ['stopMonitors']);
+    expect(r.motions, isEmpty);
+  }
   r.events.clear();
   addTearDown(r.sticks.close);
   return r;
 }
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('182 手柄两处设置同步，重进控制与重启应用保留选择', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(920, 412);
+    addTearDown(t.view.reset);
+    final row = find.byKey(const Key('show-virtual-joysticks'));
+    Future<void> click(Finder f) async {
+      await t.ensureVisible(f);
+      await t.tap(f);
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+    }
+
+    Future<void> start() async {
+      await t.pumpWidget(PartnerApp(robot: _PhoneConsole()));
+      await click(find.byKey(const Key('login-submit')));
+    }
+
+    await start();
+    await click(find.byIcon(Icons.settings_outlined));
+    await click(row);
+    expect(t.widget<SwitchListTile>(row).value, isFalse);
+    await click(find.byTooltip('关闭'));
+    await click(find.byKey(const Key('monitor-DEMO-D1-01')));
+    expect(find.byType(FloatingJoystick), findsNothing);
+    await click(find.byKey(const Key('desktop-settings')));
+    await click(find.byKey(const Key('settings-sticks')));
+    expect(t.widget<SwitchListTile>(row).value, isFalse);
+    await click(row);
+    await click(find.byTooltip('收起工具'));
+    expect(find.byType(FloatingJoystick), findsNWidgets(2));
+    await click(find.byTooltip('结束控制'));
+    await click(find.byIcon(Icons.settings_outlined));
+    expect(t.widget<SwitchListTile>(row).value, isTrue);
+    await click(row);
+    await t.pumpWidget(const SizedBox.shrink());
+    await start();
+    await click(find.byKey(const Key('monitor-DEMO-D1-01')));
+    expect(find.byType(FloatingJoystick), findsNothing);
+    expect(find.byKey(const Key('official-emergency')), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final lan in [true, false]) {
+    for (final (prefix, label) in [
+      ('02A015', '智元 D1'),
+      ('01A015', '智身 ZSL-1'),
+    ]) {
+      testWidgets('163 手柄控制页与调速窗口 $label lan=$lan', (t) async {
+        final r = await _openPad(
+          t,
+          lan: lan,
+          x1: {
+            'driver': 'genisom_sdk',
+            'model': 'XG',
+            'state': 'ready',
+            'transport': 'genisom_udp',
+            'hardwareSn': '${prefix}DEMO00001',
+            'generation': 'udp-1',
+            'actions': [
+              'joystick',
+              'stop',
+              'stand',
+              'lie',
+              'emergency',
+              'move',
+              'lowSpeed',
+              'stay',
+            ],
+          },
+        );
+        expect(
+          t.widget<Text>(find.byKey(const Key('control-body-model'))).data,
+          label,
+        );
+        await t.tap(find.byKey(const Key('genisom-speed')));
+        await t.pumpAndSettle();
+        expect(find.text('$label 速度档位'), findsOneWidget);
+        expect(r.motions, isEmpty);
+        expect(r.events, isEmpty);
+        expect(t.takeException(), isNull);
+        await t.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  }
+
+  const x1 = {
+    'driver': 'dobot_x1',
+    'model': 'miniQuadW',
+    'variant': 'wheeled',
+    'state': 'ready',
+    'generation': 'http1',
+    'transport': 'http',
+    'readOnly': false,
+    'locked': false,
+    'occupied': false,
+    'actions': [
+      'joystick',
+      'stop',
+      'emergency',
+      'stand',
+      'lie',
+      'move',
+      'lowSpeed',
+      'stay',
+      'dance',
+    ],
+  };
   for (final lan in [false, true]) {
+    testWidgets('182 隐藏虚拟摇杆移除触摸区，保留实体双杆、松杆停车和急停 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan, x1: x1);
+      r.checkedBody = r.inPlace = true;
+      await t.pump(const Duration(milliseconds: 420));
+      final sticks = find.byType(FloatingJoystick);
+      expect(sticks, findsNWidgets(2));
+      final centers = [t.getCenter(sticks.first), t.getCenter(sticks.last)];
+      final video = t.element(find.byType(RobotVideo));
+      Future<void> tap(Finder f) async {
+        await t.tap(f);
+        await t.pumpAndSettle();
+      }
+
+      Future<void> toggle(bool before) async {
+        await tap(find.byKey(const Key('desktop-settings')));
+        await tap(find.byKey(const Key('settings-sticks')));
+        final row = find.byKey(const Key('show-virtual-joysticks'));
+        expect(t.widget<SwitchListTile>(row).value, before);
+        await tap(row);
+        expect(t.widget<SwitchListTile>(row).value, !before);
+        await tap(find.byTooltip('收起工具'));
+        expect(t.element(find.byType(RobotVideo)), same(video));
+      }
+
+      await toggle(true);
+      expect(sticks, findsNothing);
+      for (final center in centers) {
+        await t.dragFrom(center, const Offset(30, -38));
+        await t.pump();
+      }
+      expect(r.motions, isEmpty);
+      expect(r.events, isEmpty);
+      expect(r.sticks.hasListener, isTrue);
+      r.push();
+      r.push(y: 1, turn: -1);
+      await t.pump();
+      expect(r.motions.last, [0.0, 1.0, -1.0, 0.0]);
+      r.push();
+      await t.pumpAndSettle();
+      expect(r.events.last, 'stop');
+      await tap(find.byTooltip('切换全屏'));
+      expect(sticks, findsNothing);
+      await tap(find.byTooltip('退出全屏'));
+      await toggle(false);
+      expect(sticks, findsNWidgets(2));
+      await toggle(true);
+      await tap(find.byKey(const Key('official-emergency')));
+      expect(r.events, contains('emergency'));
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+    for (final stand in [false, true]) {
+      testWidgets('X1-W ↑ 只在 stand 授权后单发，调速不触发姿态 lan=$lan stand=$stand', (
+        t,
+      ) async {
+        final r = await _openPad(
+          t,
+          lan: lan,
+          x1: {
+            ...x1,
+            'actions': [
+              'joystick',
+              'stop',
+              'move',
+              'lie',
+              'emergency',
+              if (stand) 'stand',
+            ],
+          },
+        );
+        r.checkedBody = true;
+        await t.pump(const Duration(milliseconds: 420));
+        expect(
+          find.byKey(const Key('posture-stand')).hitTestable(),
+          stand ? findsOneWidget : findsNothing,
+        );
+        expect(find.text('站起'), stand ? findsOneWidget : findsNothing);
+        for (final key in [
+          GamepadButton.up,
+          GamepadButton.down,
+          GamepadButton.left,
+        ]) {
+          r.key(key, true);
+          await t.pumpAndSettle();
+          for (var i = 0; i < 8; i++) {
+            r.key(key, true);
+            await t.pump(const Duration(milliseconds: 150));
+          }
+          r.key(key, false);
+          await t.pumpAndSettle();
+        }
+        expect(r.events, [
+          if (stand) 'checked:stand',
+          'checked:lie',
+          'checked:move',
+        ]);
+        r.events.clear();
+        for (final key in [
+          GamepadButton.right,
+          GamepadButton.down,
+          GamepadButton.up,
+          GamepadButton.left,
+        ]) {
+          r.press(key);
+          await t.pumpAndSettle();
+        }
+        expect(find.text('X1 速度档位'), findsNothing);
+        expect(r.events, isEmpty);
+        r.press(GamepadButton.up);
+        await t.pumpAndSettle();
+        expect(r.events, [if (stand) 'checked:stand']);
+        expect(r.motions, isEmpty);
+        await t.pumpWidget(const SizedBox());
+      });
+    }
+    testWidgets('X1 只读保留监看，点击画面和设备信息均不可接管 lan=$lan', (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(920, 412);
+      addTearDown(t.view.reset);
+      final r = _PadConsole()
+        ..lan = lan
+        ..x1 = {...x1, 'readOnly': true, 'actions': <String>[]};
+      // These single-subscription streams deliberately never get a listener.
+      addTearDown(() {
+        unawaited(r.keys.close());
+        unawaited(r.sticks.close());
+      });
+      await t.pumpWidget(PartnerApp(robot: r));
+      await t.tap(find.byKey(const Key('login-submit')));
+      await t.pumpAndSettle();
+      expect(find.textContaining('X1 轮足 在线 · 只读'), findsOneWidget);
+      expect(_feeds(t), ['DEMO-D1-01']);
+      await t.tap(find.byKey(const Key('monitor-DEMO-D1-01')));
+      await t.pumpAndSettle();
+      expect(find.byType(ControlPage), findsNothing);
+      expect(find.byKey(const Key('official-emergency')), findsNothing);
+      expect(r.sticks.hasListener, isFalse);
+      expect(r.keys.hasListener, isFalse);
+      expect(r.events, isEmpty);
+      await t.tap(find.byKey(const Key('monitor-info-DEMO-D1-01')));
+      await t.pumpAndSettle();
+      expect(find.text('设备管理'), findsOneWidget);
+      expect(find.text('已连接 · 只读'), findsOneWidget);
+      expect(find.text('申请控制'), findsNothing);
+      expect(find.text('测试上装'), findsNothing);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('X1-W 接入即锁定，拒绝保留锁定，解除后新推杆才生效 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan, x1: x1);
+      r.checkedBody = r.inPlace = r.latched = true;
+      await t.pump(const Duration(milliseconds: 420));
+      expect(find.text('解除急停'), findsOneWidget);
+      r.push();
+      r.push(y: 1);
+      r.press(GamepadButton.up);
+      await t.pumpAndSettle();
+      expect(r.motions, isEmpty);
+      expect(r.events, isEmpty);
+      r.push();
+      for (final fail in [true, false]) {
+        r.resetError = fail ? '上装拒绝解除急停 · 机身明确拒绝' : null;
+        await t.tap(find.byKey(const Key('inline-reset')));
+        await t.pumpAndSettle();
+        final confirm = find.byKey(const Key('confirm-reset'));
+        await t.ensureVisible(confirm);
+        await t.tap(confirm);
+        await t.pumpAndSettle();
+        await t.pump(const Duration(milliseconds: 420));
+        expect(
+          find.textContaining('上装拒绝解除急停'),
+          fail ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.byKey(const Key('inline-reset')),
+          fail ? findsOneWidget : findsNothing,
+        );
+      }
+      expect(r.events, ['reset', 'reset']);
+      r.push(y: 1);
+      await t.pump();
+      expect(r.motions, isEmpty);
+      r.push();
+      await t.tap(find.byKey(const Key('posture-stand')));
+      await t.pumpAndSettle();
+      expect(r.events, ['reset', 'reset', 'checked:stand', 'stop']);
+      expect(r.motions, isEmpty);
+      r.push(y: .1);
+      await t.pump();
+      expect(r.motions.single[1], closeTo(.1, .00001));
+      expect(r.x1Ratios.single, 50);
+      r.push();
+      await t.pumpAndSettle();
+      expect(r.events.last, 'stop');
+      await t.pumpWidget(const SizedBox());
+    });
+
+    for (final kind in ['go2', 'genisom', 'x1']) {
+      testWidgets('169 仅持续偏杆 500 ms 时提示，回中、断开立即消失 $kind lan=$lan', (t) async {
+        final r = await _openPad(
+          t,
+          lan: lan,
+          go2: kind == 'go2',
+          x1: kind == 'x1' ? x1 : null,
+        );
+        final hint = find.textContaining('请将摇杆回中后再推');
+        await t.pump(const Duration(milliseconds: 600));
+        expect(hint, findsNothing);
+        for (final center in [true, false]) {
+          r.sticks.add(null);
+          for (var i = 0; i < 5; i++) {
+            r.push(y: 1);
+            await t.pump(Duration(milliseconds: i == 4 ? 99 : 100));
+          }
+          expect(hint, findsNothing);
+          await t.pump(const Duration(milliseconds: 1));
+          expect(hint, findsOneWidget);
+          expect(r.motions, isEmpty);
+          if (center) {
+            r.push();
+          } else {
+            r.sticks.add(null);
+          }
+          await t.pump();
+          expect(hint, findsNothing);
+        }
+        r.push(y: 1);
+        await t.pump(const Duration(milliseconds: 550));
+        expect(hint, findsNothing);
+        expect(r.motions, isEmpty);
+        r.push();
+        r.push(y: 1);
+        await t.pump();
+        expect(r.motions, isNotEmpty);
+        r.push();
+        await t.pumpAndSettle();
+        expect(hint, findsNothing);
+        await t.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('X1-W 接管无动作、无站起提示，回中后六向直接推杆 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan, x1: x1);
+      r.checkedBody = r.inPlace = true;
+      await t.pump(const Duration(milliseconds: 420));
+      expect(find.textContaining('请先按'), findsNothing);
+      expect(r.events, isEmpty);
+      expect(r.motions, isEmpty);
+      for (final sign in [1.0, -1.0]) {
+        for (var axis = 0; axis < 3; axis++) {
+          r.push();
+          r.push(
+            x: axis == 0 ? sign : 0,
+            y: axis == 1 ? sign : 0,
+            turn: axis == 2 ? sign : 0,
+          );
+          await t.pump();
+          expect(r.motions.last, List<double>.filled(4, 0)..[axis] = sign);
+          r.push();
+          await t.pumpAndSettle();
+        }
+      }
+      expect(r.events, List.filled(6, 'stop'));
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('X1-W 上键与左键均须收到回中确认，只接受回中后的新输入 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan, x1: x1);
+      r.checkedBody = r.inPlace = true;
+      await t.pump(const Duration(milliseconds: 420));
+      for (final key in [GamepadButton.up, GamepadButton.left]) {
+        final action = key == GamepadButton.up ? 'stand' : 'move';
+        r.events.clear();
+        r.motions.clear();
+        // A held stick from before takeover must never start a movement.
+        r.push(x: 1);
+        r.press(key);
+        await t.pumpAndSettle();
+        expect(r.events, ['checked:$action']);
+        expect(r.motions, isEmpty);
+        expect(find.textContaining('回中'), findsNothing);
+        r.stopReply = Completer<void>();
+        r.push();
+        r.push();
+        r.push(y: 1);
+        await t.pump();
+        expect(r.events, ['checked:$action', 'stop']);
+        r.stopReply!.complete();
+        await t.pumpAndSettle();
+        r.stopReply = null;
+        r.push(y: 1);
+        await t.pump();
+        expect(r.motions, isEmpty);
+        for (final value in [.1, 1.0]) {
+          r.push();
+          r.push(y: .049);
+          r.push(y: value);
+          await t.pump();
+          expect(r.motions.last[1], closeTo(value, .00001));
+          r.push();
+          await t.pumpAndSettle();
+        }
+        expect(r.events, ['checked:$action', 'stop', 'stop', 'stop']);
+        r.press(GamepadButton.down);
+        await t.pumpAndSettle();
+        expect(r.events.last, 'checked:lie');
+      }
+      r.motions.clear();
+      r.push();
+      r.press(GamepadButton.up);
+      await t.pumpAndSettle();
+      r.postureError = '上装未确认机身受理 · 机身响应超时，结果未知';
+      r.press(GamepadButton.down);
+      await t.pumpAndSettle();
+      expect(find.textContaining('结果未知'), findsOneWidget);
+      r.push(y: 1);
+      await t.pump();
+      expect(r.motions, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('X1-W 五项接管不强制按键，回中失败或被急停抢占不能放行 lan=$lan', (t) async {
+      final r = await _openPad(
+        t,
+        lan: lan,
+        x1: {
+          ...x1,
+          'actions': ['joystick', 'stop', 'move', 'lie', 'emergency'],
+        },
+      );
+      r.checkedBody = r.inPlace = true;
+      await t.pump(const Duration(milliseconds: 420));
+      expect(find.textContaining('先按 ← 移动'), findsNothing);
+      expect(find.textContaining('↑ 站起'), findsNothing);
+      r.push();
+      r.stopReply = Completer<void>();
+      r.press(GamepadButton.left);
+      await t.pump();
+      r.stopReply!.completeError(const RobotException('回中失败'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('回中未确认'), findsOneWidget);
+      r.push(y: 1);
+      await t.pump();
+      expect(r.motions, isEmpty);
+      r.push();
+      r.stopReply = Completer<void>();
+      r.press(GamepadButton.left);
+      await t.pump();
+      await t.tap(find.byKey(const Key('official-emergency')));
+      await t.pump();
+      r.stopReply!.complete();
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('inline-reset')), findsOneWidget);
+      expect(r.events, [
+        'checked:move',
+        'stop',
+        'checked:move',
+        'stop',
+        'emergency',
+      ]);
+      expect(find.textContaining('已受理，请推摇杆'), findsNothing);
+      expect(r.motions, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('176 X1-W 等待停车时采样，只处理确认后的新方向 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan, x1: x1);
+      r.checkedBody = r.inPlace = true;
+      await t.pump(const Duration(milliseconds: 420));
+      r.push();
+      r.press(GamepadButton.up);
+      await t.pumpAndSettle();
+      r.push(y: 1);
+      await t.pump();
+      expect(r.motions.single, [0, 1, 0, 0]);
+      r.stopReply = Completer<void>();
+      r.push();
+      // Keep changing directions through a status poll and the 500 ms hint.
+      for (var i = 0; i < 8; ++i) {
+        r.push(x: i.isEven ? 1 : -1, turn: .6);
+        await t.pump(const Duration(milliseconds: 70));
+      }
+      expect(r.motions, hasLength(1));
+      expect(r.events, ['checked:stand', 'stop', 'stop']);
+      expect(find.textContaining('请将摇杆回中后再推'), findsNothing);
+      r.stopReply!.complete();
+      await t.pump(const Duration(milliseconds: 30));
+      expect(r.motions, hasLength(1));
+      r.push(x: .75, y: -.9, turn: -.4);
+      await t.pump();
+      expect(r.motions, hasLength(2));
+      expect(r.motions.last, [.75, -.9, -.4, 0]);
+      expect(r.x1Ratios.last, 50);
+      await t.pump(const Duration(milliseconds: 29));
+      expect(r.motions, hasLength(2));
+      await t.pump(const Duration(milliseconds: 1));
+      expect(r.motions, hasLength(3));
+      r.push();
+      await t.pumpAndSettle();
+      expect(r.events, ['checked:stand', 'stop', 'stop', 'stop']);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('176 X1-W 等待中再松杆，回执不能驱动任何旧方向 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan, x1: x1);
+      r.checkedBody = r.inPlace = true;
+      await t.pump(const Duration(milliseconds: 420));
+      r.push();
+      r.push(turn: 1);
+      await t.pump();
+      r.stopReply = Completer<void>();
+      r.push();
+      r.push(y: 1);
+      r.push();
+      r.stopReply!.complete();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 300));
+      expect(r.events, ['stop']);
+      expect(r.motions, hasLength(1));
+      r.push(y: -1);
+      expect(r.motions.last, [0, -1, 0, 0]);
+      r.push();
+      await t.pumpWidget(const SizedBox());
+    });
+
+    for (final (profile, body, gain) in [
+      ('176 X1-W', x1, 1.0),
+      ('178 Go2', _Desktop.go2Chassis, 0.4),
+      for (final prefix in ['02A015', '01A015'])
+        (
+          '178 XG $prefix',
+          <String, dynamic>{
+            'driver': 'genisom_sdk',
+            'model': 'XG',
+            'state': 'ready',
+            'generation': 'udp-1',
+            'hardwareSn': '${prefix}DEMO00001',
+            'actions': [
+              'joystick',
+              'stop',
+              'emergency',
+              'move',
+              'stand',
+              'lie',
+            ],
+          },
+          0.5,
+        ),
+    ]) {
+      final wheel = body['driver'] == 'dobot_x1';
+      if (!wheel) {
+        for (final outcome in [
+          'live',
+          'released',
+          'unverified',
+          'changed',
+          'recovering',
+        ]) {
+          testWidgets('$profile 停车接续 $outcome lan=$lan', (t) async {
+            final r = await _openPad(t, lan: lan, x1: body);
+            r.checkedBody = r.inPlace = true;
+            r.metrics['padStopResume'] = outcome != 'unverified';
+            await t.pump(const Duration(milliseconds: 420));
+            r.push();
+            r.push(turn: 1);
+            await t.pump();
+            expect(r.motions.single, [0, 0, gain, 0]);
+            r.stopReply = Completer<void>();
+            r.push();
+            // Still receiving fresh sticks while one ordinary stop is pending.
+            for (var i = 0; i < 8; i++) {
+              r.push(x: i.isOdd ? 1 : -1, turn: 1);
+              if (outcome == 'changed') r.metrics['padStopResume'] = false;
+              if (outcome == 'recovering') {
+                r.metrics['stopRecovering'] = true;
+                r.metrics['dog'] = false;
+              }
+              await t.pump(const Duration(milliseconds: 70));
+            }
+            if (outcome == 'live')
+              expect(find.textContaining('请将摇杆回中后再推'), findsNothing);
+            if (outcome == 'released') r.push();
+            expect(r.events.where((e) => e == 'stop'), hasLength(1));
+            r.stopReply!.complete();
+            await t.pump(const Duration(milliseconds: 30));
+            expect(r.motions, hasLength(1));
+            if (outcome != 'released') r.push(y: -1, turn: -.5);
+            await t.pump();
+            if (outcome == 'live') {
+              expect(r.motions.last, [0, -gain, -gain * .5, 0]);
+              r.push(x: 1);
+              r.push(y: 1, turn: -1);
+              await t.pump(const Duration(milliseconds: 19));
+              expect(r.motions, hasLength(2));
+              await t.pump(const Duration(milliseconds: 1));
+              expect(r.motions, hasLength(3));
+              expect(r.motions.last, [0, gain, -gain, 0]);
+              r.push();
+            } else {
+              expect(r.motions, hasLength(1));
+            }
+            await t.pumpWidget(const SizedBox());
+          });
+        }
+      }
+      for (final reason in [
+        'disconnect',
+        'gap',
+        'afterAckGap',
+        'lostVideo',
+        'epoch',
+        'emergency',
+        'failed',
+        'focus',
+      ]) {
+        testWidgets('$profile $reason 作废停车期间的新推杆 lan=$lan', (t) async {
+          final r = await _openPad(t, lan: lan, x1: body);
+          r.metrics['padStopResume'] = !wheel;
+          r.checkedBody = r.inPlace = true;
+          await t.pump(const Duration(milliseconds: 420));
+          r.push();
+          r.push(x: 1);
+          await t.pump();
+          r.stopReply = Completer<void>();
+          r.push();
+          r.push(y: 1);
+          await t.pump();
+          switch (reason) {
+            case 'disconnect':
+              r.sticks.add(null);
+            case 'gap':
+              await t.pump(const Duration(milliseconds: 251));
+            case 'lostVideo':
+              r.video = false;
+              await t.pump(const Duration(milliseconds: 400));
+              r.video = true;
+              await t.pump(const Duration(milliseconds: 400));
+            case 'epoch':
+              r.metrics['videoEpoch'] = 9;
+              for (var n = 0; n < 6; ++n) {
+                r.push(y: 1);
+                await t.pump(const Duration(milliseconds: 70));
+              }
+            case 'emergency':
+              await t.tap(find.byKey(const Key('official-emergency')));
+              await t.pump();
+              expect(r.events, contains('emergency'));
+            case 'focus':
+              t.binding.handleAppLifecycleStateChanged(
+                AppLifecycleState.inactive,
+              );
+              t.binding.handleAppLifecycleStateChanged(
+                AppLifecycleState.resumed,
+              );
+              await t.pump();
+          }
+          if (reason == 'failed') {
+            r.stopReply!.completeError(const RobotException('停车失败'));
+          } else {
+            r.stopReply!.complete();
+          }
+          await t.pump();
+          if (reason == 'afterAckGap')
+            await t.pump(const Duration(milliseconds: 251));
+          for (var n = 0; n < 9; ++n) {
+            r.push(y: 1);
+            await t.pump(const Duration(milliseconds: 70));
+          }
+          expect(r.motions, hasLength(1));
+          if (reason == 'failed')
+            expect(find.textContaining('停止未确认'), findsWidgets);
+          if (reason == 'gap' ||
+              reason == 'disconnect' ||
+              reason == 'afterAckGap') {
+            expect(find.textContaining('请将摇杆回中后再推'), findsOneWidget);
+            r.push();
+            r.push(turn: -1);
+            expect(r.motions.last, [0, 0, -gain, 0]);
+          }
+          await t.pumpWidget(const SizedBox());
+        });
+      }
+    }
+
+    testWidgets('X1-W 三档全轴、调档、回中与急停互锁 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan, x1: x1);
+      r.checkedBody = true;
+      r.inPlace = true;
+      await t.pump(const Duration(milliseconds: 420));
+      Future<void> tap(GamepadButton b) async {
+        r.press(b);
+        await t.pumpAndSettle();
+      }
+
+      expect(find.text('50%'), findsOneWidget);
+      expect(find.text('原地'), findsNothing);
+      expect(find.text('dance'), findsNothing);
+      for (final key in [
+        GamepadButton.up,
+        GamepadButton.down,
+        GamepadButton.left,
+      ]) {
+        await tap(key);
+      }
+      expect(r.events, ['checked:stand', 'checked:lie', 'checked:move']);
+      r.events.clear();
+      r.push();
+      await t.pumpAndSettle();
+      expect(r.events, ['stop']);
+      r.events.clear();
+      for (final ratio in [50, 75, 100]) {
+        if (ratio > 50) {
+          await tap(GamepadButton.right);
+          expect(find.text('X1 速度档位'), findsOneWidget);
+          expect(find.text('摇杆输出比例'), findsOneWidget);
+          expect(find.text('中速'), findsOneWidget);
+          expect(find.text('75%'), findsWidgets);
+          expect(find.text('30%'), findsNothing);
+          expect(find.text('前进 m/s'), findsNothing);
+          await tap(GamepadButton.down);
+          await tap(GamepadButton.right);
+        }
+        expect(r.events, isEmpty);
+        expect(find.text('$ratio%'), findsOneWidget);
+        r.push(x: -.5, y: 1, turn: -1);
+        r.press(GamepadButton.right);
+        r.press(GamepadButton.down);
+        await t.pump();
+        expect(find.text('X1 速度档位'), findsOneWidget);
+        expect(r.events, isEmpty);
+        expect(r.motions.last, [-.5, 1, -1, 0]);
+        expect(r.x1Ratios.last, ratio);
+        expect(find.textContaining('前进 · 左移 · 左转'), findsOneWidget);
+        r.stopReply = Completer<void>();
+        r.push();
+        r.press(GamepadButton.right);
+        await t.pump();
+        expect(find.text('X1 速度档位'), findsOneWidget);
+        expect(r.events, ['stop']);
+        expect(find.text('停车确认中   ← 取消'), findsOneWidget);
+        r.stopReply!.complete();
+        await t.pumpAndSettle();
+        r.press(GamepadButton.left);
+        await t.pumpAndSettle();
+        expect(find.text('$ratio%'), findsOneWidget);
+        r.events.clear();
+      }
+      await t.tap(find.byKey(const Key('official-emergency')));
+      await t.pumpAndSettle();
+      expect(r.events, contains('emergency'));
+      final count = r.motions.length;
+      r.push();
+      r.push(y: 1);
+      await tap(GamepadButton.up);
+      expect(r.motions, hasLength(count));
+      expect(r.events, isNot(contains('checked:stand')));
+      expect(find.text('50%'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+
     testWidgets('安卓手柄十字键姿态、档位预选、确认、取消，避免长按连发 lan=$lan', (t) async {
       final r = await _openPad(t, lan: lan, go2: true);
       final labels = t
@@ -312,14 +1153,116 @@ void main() {
       r.press(GamepadButton.right);
       r.press(GamepadButton.down);
       await t.pump();
-      expect(find.text('Go2 速度档位'), findsNothing);
+      expect(find.text('Go2 速度档位'), findsOneWidget);
       expect(r.events, isNot(contains('lie')));
       r.push();
+      await t.pumpAndSettle();
+      await tap(GamepadButton.right);
+      expect(find.text('高速'), findsOneWidget);
       await t.pumpWidget(const SizedBox());
       expect(r.keys.hasListener, isFalse);
     });
 
-    testWidgets('安卓手柄智身原地移动和低速，B 画面、Y 灯光、X 文字面板，输入不误触 lan=$lan', (t) async {
+    testWidgets('掌机先判回中再缩放，小幅三轴有效 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan);
+      r.push();
+      r.push(x: .049, y: -.049, turn: .049);
+      await t.pump();
+      expect(r.motions, isEmpty);
+      r.push(x: .05, y: -.08, turn: .06);
+      await t.pump();
+      expect(r.motions.last, [.025, -.04, .03, 0]);
+      r.push();
+      await t.pumpAndSettle();
+      expect(r.events, ['stop']);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('智身掌机三档、组合满杆、预选取消、停车确认与急停 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan);
+      Future<void> press(GamepadButton button) async {
+        r.press(button);
+        await t.pumpAndSettle();
+      }
+
+      expect(find.byKey(const Key('genisom-speed')), findsOneWidget);
+      expect(find.text('50%'), findsOneWidget);
+      r.push();
+      await press(GamepadButton.right);
+      expect(find.text('智身 ZSL-1 速度档位'), findsOneWidget);
+      expect(find.text('摇杆输出比例'), findsOneWidget);
+      expect(find.text('中速'), findsOneWidget);
+      expect(find.text('前进 m/s'), findsNothing);
+      await press(GamepadButton.down);
+      await press(GamepadButton.left);
+      expect(find.text('50%'), findsOneWidget);
+      expect(r.events, isEmpty);
+      for (final ratio in [50, 75, 100]) {
+        if (ratio > 50) {
+          await press(GamepadButton.right);
+          await press(GamepadButton.down);
+          await press(GamepadButton.right);
+        }
+        expect(find.text('$ratio%'), findsOneWidget);
+        expect(r.events, isEmpty);
+        final gain = ratio / 100;
+        r.push(x: 1, y: -1, turn: 1);
+        await t.pump();
+        expect(r.motions.last, [gain, -gain, gain, 0]);
+        expect(find.textContaining('后退 · 右移 · 右转'), findsOneWidget);
+        expect(r.x1Ratios, isEmpty);
+        r.press(GamepadButton.right);
+        r.press(GamepadButton.up);
+        r.push(x: -1, y: 1, turn: -1);
+        await t.pump(const Duration(milliseconds: 19));
+        expect(r.motions.last, [gain, -gain, gain, 0]);
+        await t.pump(const Duration(milliseconds: 1));
+        expect(r.motions.last, [-gain, gain, -gain, 0]);
+        r.push(x: -.5, y: .25, turn: -.75);
+        await t.pump(const Duration(milliseconds: 20));
+        expect(r.motions.last, [-.5 * gain, .25 * gain, -.75 * gain, 0]);
+        expect(r.events, isEmpty);
+        expect(find.text('智身 ZSL-1 速度档位'), findsOneWidget);
+        r.stopReply = Completer<void>();
+        r.push();
+        await press(GamepadButton.right);
+        expect(find.text('智身 ZSL-1 速度档位'), findsOneWidget);
+        expect(r.events, ['stop']);
+        expect(find.text('停车确认中   ← 取消'), findsOneWidget);
+        r.stopReply!.complete();
+        await t.pumpAndSettle();
+        r.stopReply = null;
+        r.press(GamepadButton.left);
+        await t.pumpAndSettle();
+        expect(find.text('$ratio%'), findsOneWidget);
+        r.events.clear();
+      }
+      await t.tap(find.byKey(const Key('genisom-speed')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('genisom-gear-standard')));
+      await t.pumpAndSettle();
+      expect(find.text('75%'), findsOneWidget);
+      final finger = await t.startGesture(
+        t.getCenter(find.byKey(const Key('stick-left'))),
+      );
+      await finger.moveBy(const Offset(0, -120));
+      expect(r.motions.last, [0, .75, 0, 0]);
+      await finger.up();
+      await t.pumpAndSettle();
+      expect(r.events, ['stop']);
+      await t.tap(find.byKey(const Key('official-emergency')));
+      await t.pumpAndSettle();
+      final count = r.motions.length;
+      r.push();
+      r.push(y: 1);
+      await press(GamepadButton.right);
+      expect(r.motions, hasLength(count));
+      expect(r.events, contains('emergency'));
+      expect(find.text('智身 ZSL-1 速度档位'), findsNothing);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('安卓手柄智身原地移动和三档，B 画面、Y 灯光、X 文字面板，输入不误触 lan=$lan', (t) async {
       final r = await _openPad(t, lan: lan);
       Future<void> tap(GamepadButton b) async {
         r.press(b);
@@ -329,7 +1272,9 @@ void main() {
       await tap(GamepadButton.left);
       await tap(GamepadButton.left);
       await tap(GamepadButton.right);
-      expect(r.events, ['stay', 'move', 'lowSpeed']);
+      expect(find.text('智身 ZSL-1 速度档位'), findsOneWidget);
+      await tap(GamepadButton.left);
+      expect(r.events, ['stay', 'move']);
       await tap(GamepadButton.b);
       expect(r.events.last, 'camera:pipOff');
       await tap(GamepadButton.b);
@@ -350,6 +1295,53 @@ void main() {
       await tap(GamepadButton.b);
       expect(r.events, isEmpty);
       expect(r.motions, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('对讲期间调档不关麦，停车回执前不提交预选 lan=$lan', (t) async {
+      final r = await _openPad(t, lan: lan);
+      Future<void> tap(GamepadButton key) async {
+        r.press(key);
+        await t.pumpAndSettle();
+      }
+
+      r.push();
+      r.key(GamepadButton.a, true);
+      await t.pump();
+      await tap(GamepadButton.right);
+      await tap(GamepadButton.down);
+      await tap(GamepadButton.right);
+      expect(find.text('75%'), findsOneWidget);
+      expect(r.events, ['mic:true']);
+      r.key(GamepadButton.a, false);
+      await t.pumpAndSettle();
+      expect(r.events, ['mic:true', 'mic:false']);
+      r.push(y: 1);
+      await t.pump();
+      r.press(GamepadButton.right);
+      r.press(GamepadButton.down);
+      r.press(GamepadButton.right);
+      await t.pump(const Duration(milliseconds: 20));
+      expect(r.motions.last, [0, .75, 0, 0]);
+      final sent = r.motions.length;
+      r.stopReply = Completer<void>();
+      r.push();
+      await tap(GamepadButton.right);
+      r.push(y: 1);
+      await t.pump();
+      r.stopReply!.complete();
+      await t.pumpAndSettle();
+      await tap(GamepadButton.right);
+      expect(find.text('智身 ZSL-1 速度档位'), findsOneWidget);
+      expect(r.motions.length, sent);
+      r.push();
+      await tap(GamepadButton.right);
+      expect(find.text('100%'), findsOneWidget);
+      expect(r.motions.length, sent);
+      r.push(y: 1);
+      await t.pump();
+      expect(r.motions.last, [0, 1, 0, 0]);
+      r.push();
       await t.pumpWidget(const SizedBox());
     });
 
@@ -536,7 +1528,71 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('六项状态图标同屏，中文别名使用序列号，缺失值不借用 SoC', (t) async {
+  testWidgets('左上角名称最多四个可见字符，缺省时显示 SN 后四位，不使用备注或旧别名', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(920, 412);
+    addTearDown(t.view.reset);
+    final r = _PhoneConsole();
+    await r.login('demo', 'demo');
+    for (final (sn, name, expected) in [
+      ('DEMO-D1-01', '  东侧巡逻  ', '东侧巡逻'),
+      ('DEMO-D1-02', '    ', '1-02'),
+      ('DEMO-D1-01', '', '1-01'),
+      ('X7', '', 'X7'),
+      ('DEMO-D1-02', ' 未命名 ', '1-02'),
+      ('DEMO-D1-01', ' DEMO-D1-01 ', '1-01'),
+      ('DEMO-D1-02', ' 越疆 ', '越疆'),
+      ('DEMO-D1-02', 'North-2', 'Nort'),
+      ('DEMO-D1-01', '这是一条很长的名称用于检查顶部状态栏不会溢出', '这是一条'),
+      ('DEMO-D1-02', '巡逻👩‍🚀甲乙', '巡逻👩‍🚀甲'),
+    ]) {
+      await t.pumpWidget(
+        MaterialApp(
+          home: ControlPage(
+            key: ValueKey(sn),
+            robot: r,
+            device: RobotDevice(
+              sn: sn,
+              name: name,
+              alias: '旧别名',
+              remark: '设备备注',
+            ),
+          ),
+        ),
+      );
+      await t.pump();
+      final title = t.widget<Text>(
+        find.byKey(const Key('control-device-label')),
+      );
+      expect(title.data, expected);
+      final label = find.byKey(const Key('control-device-label'));
+      final box = find
+          .ancestor(of: label, matching: find.byType(FittedBox))
+          .first;
+      expect(
+        t.getSize(box).width,
+        lessThanOrEqualTo(4 * title.style!.fontSize!),
+      );
+      final fullName = name.trim();
+      if (fullName != sn && fullName.characters.length > 4) {
+        expect(find.byTooltip(fullName), findsOneWidget);
+        expect(find.text(fullName), findsNothing);
+        await t.longPress(label);
+        await t.pump(const Duration(milliseconds: 250));
+        expect(find.text(fullName, findRichText: true), findsOneWidget);
+        await t.pump(const Duration(seconds: 3));
+        await t.pumpAndSettle();
+      } else {
+        expect(find.byTooltip(expected), findsOneWidget);
+      }
+      expect(title.maxLines, 1);
+      expect(title.overflow, TextOverflow.ellipsis);
+      expect(t.takeException(), isNull);
+    }
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('六项状态图标与局域网设备名称同屏，缺失值不借用 SoC', (t) async {
     final r = await _openPad(t, lan: true, go2: true);
     r.metrics = const {
       'power': 0,
@@ -563,7 +1619,18 @@ void main() {
         text,
         containsAll(['-52 dBm', '0%', '51.2°C', '61.9°C', '2.10 Mbps', '0 ms']),
       );
-      expect(text.join(), isNot(matches(RegExp(r'[\u3400-\u9fff]'))));
+      for (final metric in ['battery', 'cpu', 'body']) {
+        final value = t.widget<Text>(find.byKey(Key('desktop-$metric')));
+        expect(value.style?.color, Colors.white);
+      }
+      final icon = find.descendant(
+        of: bar,
+        matching: find.byIcon(Icons.battery_std_rounded),
+      );
+      expect(t.widget<Icon>(icon).color, Colors.orangeAccent);
+      if (width >= 570) expect(text, contains('测试 G'));
+      final metrics = text.where((value) => value != '测试 G');
+      expect(metrics.join(), isNot(matches(RegExp(r'[\u3400-\u9fff]'))));
       expect(t.takeException(), isNull);
     }
     r.metrics = const {
@@ -634,15 +1701,15 @@ void main() {
         await t.pump(const Duration(milliseconds: 20));
       }
       expect(r.motions, [
-        [.4, 0, 0, 0],
+        [.5, 0, 0, 0],
       ]);
       r.moveReply!.complete();
       await t.pump();
       r.moveReply = Completer<void>();
       await t.pump(const Duration(milliseconds: 20));
       expect(r.motions, [
-        [.4, 0, 0, 0],
-        [-.2, 0, 0, 0],
+        [.5, 0, 0, 0],
+        [-.25, 0, 0, 0],
       ]);
       r.push();
       expect(r.events, ['stop']);
@@ -659,7 +1726,8 @@ void main() {
         r.push(x: .03, y: -.04, turn: .01);
         expect(r.motions, isEmpty);
         r.push(x: -.5, y: .5, turn: 1);
-        expect(r.motions.single, [-.2, .2, .4, 0]);
+        final gain = go2 ? .4 : .5;
+        expect(r.motions.single, [-gain / 2, gain / 2, gain, 0]);
         if (go2) expect(r.events, contains('gear-low'));
         for (var i = 0; i < 6; i++) {
           r.push(x: -.5, y: .5, turn: 1);
@@ -668,11 +1736,11 @@ void main() {
         expect(r.motions.length, greaterThan(3));
         r.push(turn: -1);
         await t.pump(const Duration(milliseconds: 100));
-        expect(r.motions.last, [0, 0, -.4, 0]);
+        expect(r.motions.last, [0, 0, -gain, 0]);
         expect(r.events, isNot(contains('stop')));
         r.push(x: .5, y: -.5);
         await t.pump(const Duration(milliseconds: 100));
-        expect(r.motions.last, [.2, -.2, 0, 0]);
+        expect(r.motions.last, [gain / 2, -gain / 2, 0, 0]);
         r.push();
         r.push();
         expect(r.events.where((e) => e == 'stop'), hasLength(1));
@@ -685,13 +1753,61 @@ void main() {
     }
   }
 
+  testWidgets('169 掌机过期先停车，持续偏杆只提示一次，松杆清除，真实错误可见', (t) async {
+    final r = await _openPad(t);
+    r.nextMotionError = '云端运动指令已过期，请松开后重新操作';
+    r.push();
+    r.push(y: 1);
+    await t.pump();
+    expect(r.events, contains('stop'));
+    expect(find.textContaining('云端运动指令'), findsNothing);
+    for (var i = 0; i < 6; i++) {
+      r.push(y: 1);
+      await t.pump(const Duration(milliseconds: 100));
+    }
+    expect(r.motions, hasLength(1));
+    expect(find.textContaining('请将摇杆回中后再推'), findsOneWidget);
+    r.push();
+    await t.pump();
+    expect(find.textContaining('回中'), findsNothing);
+    r.nextMotionError = '设备已被其他终端控制';
+    r.push(x: 1);
+    await t.pump();
+    expect(r.motions, hasLength(2));
+    expect(find.textContaining('设备已被其他终端控制'), findsOneWidget);
+    r.push();
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('169 桌面按键过期不重复发送，不残留回中提示，新按键才恢复', (t) async {
+    final r = await _start(t, enter: true);
+    r.nextMotionError = '云端运动指令已过期，请松开后重新操作';
+    await t.sendKeyDownEvent(LogicalKeyboardKey.keyW);
+    await t.pump();
+    expect(r.events, contains('stop'));
+    for (var i = 0; i < 6; i++) {
+      await t.sendKeyRepeatEvent(LogicalKeyboardKey.keyW);
+      await t.pump(const Duration(milliseconds: 100));
+    }
+    expect(r.motions, hasLength(1));
+    expect(find.textContaining('云端运动指令'), findsNothing);
+    expect(find.textContaining('回中'), findsNothing);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.keyW);
+    await t.pump();
+    await t.sendKeyDownEvent(LogicalKeyboardKey.keyD);
+    await t.pump();
+    expect(r.motions.last, [.4, 0, 0, 0]);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.keyD);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('实体杆失联、超时或画面中断后保持偏转不能自动恢复', (t) async {
     final r = await _openPad(t);
     for (final interrupted in ['lost', 'timeout', 'video', 'focus']) {
       r.push();
       r.push(y: 1);
       await t.pump();
-      expect(r.motions.last, [0, .4, 0, 0]);
+      expect(r.motions.last, [0, .5, 0, 0]);
       r.events.clear();
       switch (interrupted) {
         case 'lost':
@@ -718,7 +1834,7 @@ void main() {
       expect(r.motions, hasLength(n), reason: interrupted);
       r.push();
       r.push(x: 1);
-      expect(r.motions.last, [.4, 0, 0, 0], reason: interrupted);
+      expect(r.motions.last, [.5, 0, 0, 0], reason: interrupted);
       r.push();
       await t.pump();
     }
@@ -920,8 +2036,9 @@ void main() {
       await tap(find.byKey(const Key('desktop-settings')));
       expect(find.text('镜头切换与校准'), findsNothing);
       await tap(find.byKey(const ValueKey('settings-V')));
-      // Both sliders and the entire action must fit above the dock.
-      for (final key in ['micGain', 'speakerGain', 'apply-volume']) {
+      expect(find.text('机器人音量'), findsOneWidget);
+      expect(find.byKey(const ValueKey('micGain')), findsNothing);
+      for (final key in ['speakerGain', 'apply-volume']) {
         final bounds = t.getRect(find.byKey(ValueKey(key)));
         expect(bounds.top, greaterThan(48));
         expect(bounds.bottom, lessThanOrEqualTo(size.height - 52));
@@ -936,6 +2053,24 @@ void main() {
       await t.pumpWidget(const SizedBox());
     });
   }
+
+  testWidgets('166 进入控制前保持原图，授权拒绝后清除并返回监看', (t) async {
+    final robot = await _start(t);
+    final approval = robot.approval = Completer<bool>();
+    await t.tap(find.byKey(const Key('monitor-DEMO-D1-01')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 200));
+    expect(find.text('preview:DEMO-D1-01'), findsOneWidget);
+    expect(find.byType(ControlPage), findsNothing);
+    approval.complete(false);
+    await t.pumpAndSettle();
+    expect(robot.events, contains('cancel-preview'));
+    expect(find.text('preview:DEMO-D1-01'), findsNothing);
+    expect(find.byType(ControlPage), findsNothing);
+    expect(find.byType(MonitorWall), findsOneWidget);
+    expect(robot.motions, isEmpty);
+    await t.pumpWidget(const SizedBox());
+  });
 
   testWidgets('监看墙只标记每台设备的连接方式，不显示全局切换', (t) async {
     t.view.devicePixelRatio = 1;
@@ -1249,6 +2384,92 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('跨端音量同步，草稿与外部更新独立，仅提交本端修改', (t) async {
+    final robot = await _start(t, enter: true);
+    final board = {'speakerGain': 2.2};
+    robot.boardGains = board;
+    final other = _Desktop()..boardGains = board;
+    expect(robot.gainReads, 0);
+    await t.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await t.pumpAndSettle();
+    expect(find.text('22%'), findsOneWidget);
+    final slider = t.widget<Slider>(find.byKey(const ValueKey('speakerGain')));
+    expect(slider.max, 100);
+    expect(slider.value, 22);
+    expect(find.text('机器人音量'), findsOneWidget);
+    expect(find.byKey(const ValueKey('micGain')), findsNothing);
+    await t.sendKeyEvent(LogicalKeyboardKey.audioVolumeUp);
+    await t.sendKeyEvent(LogicalKeyboardKey.audioVolumeDown);
+    await t.pumpAndSettle();
+    expect(find.text('22%'), findsOneWidget);
+    expect(robot.events, isEmpty);
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pumpAndSettle();
+    await other.action('speakerGain', '10.0');
+    await t.pump(const Duration(milliseconds: 1250));
+    await t.pumpAndSettle();
+    expect(find.text('100% → 27%'), findsOneWidget);
+    expect(robot.events, isEmpty);
+    final reads = robot.gainReads;
+    await t.tap(find.byKey(const Key('apply-volume')));
+    await t.pumpAndSettle();
+    expect(robot.gainReads, reads + 1);
+    expect(robot.events, ['speakerGain']);
+    expect(await other.robotVolume(), 2.7);
+    expect(find.text('27%'), findsOneWidget);
+    await other.action('speakerGain', '0');
+    await t.pump(const Duration(milliseconds: 1250));
+    await t.pumpAndSettle();
+    expect(find.text('0%'), findsOneWidget);
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    final last = robot.gainReads;
+    await t.pump(const Duration(seconds: 4));
+    expect(robot.gainReads, last);
+    await t.pumpWidget(const SizedBox());
+  }, variant: desktops);
+
+  testWidgets('音量回执只认上装，旧读数和失败不能覆盖新值', (t) async {
+    final robot = await _start(t, enter: true);
+    robot.boardGains = {'speakerGain': 2.0};
+    await t.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await t.pumpAndSettle();
+    final old = Completer<double>();
+    robot.nextRead = old;
+    await t.pump(const Duration(milliseconds: 1250));
+    await t.pumpAndSettle();
+    expect(robot.nextRead, isNull);
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pumpAndSettle();
+    final verify = Completer<double>();
+    robot.nextRead = verify;
+    await t.tap(find.byKey(const Key('apply-volume')));
+    await t.pumpAndSettle();
+    expect(find.text('正在核对'), findsOneWidget);
+    expect(find.text('25%'), findsNothing);
+    verify.complete(3.3);
+    await t.pumpAndSettle();
+    old.complete(2.0);
+    await t.pumpAndSettle();
+    expect(find.text('33%'), findsOneWidget);
+    expect(find.text('以当前读数为准'), findsOneWidget);
+    robot.noGains = true;
+    await t.pump(const Duration(milliseconds: 1250));
+    await t.pumpAndSettle();
+    expect(find.text('33%'), findsNothing);
+    expect(find.text('未读到机器人音量'), findsOneWidget);
+    expect(
+      t.widget<Slider>(find.byKey(const ValueKey('speakerGain'))).onChanged,
+      isNull,
+    );
+    robot.noGains = false;
+    await t.pump(const Duration(seconds: 4));
+    await t.pumpAndSettle();
+    expect(find.text('25%'), findsOneWidget);
+    expect(robot.events, ['speakerGain']);
+    await t.pumpWidget(const SizedBox());
+  }, variant: desktops);
+
   testWidgets('桌面键帽与实际按键一致，灯光音量和面板可用键盘操作', (t) async {
     final robot = await _start(t, enter: true, size: const Size(960, 640));
     Iterable<String> stickKeys(String side) => t
@@ -1315,8 +2536,7 @@ void main() {
     expect(robot.motions, isEmpty);
     await press(LogicalKeyboardKey.escape);
     await press(LogicalKeyboardKey.keyV);
-    await press(LogicalKeyboardKey.arrowRight);
-    await press(LogicalKeyboardKey.arrowDown);
+    await press(LogicalKeyboardKey.arrowUp);
     expect(robot.events, ['nearOn', 'farOn', 'warnOn', 'warnMode', 'allOff']);
     await t.tap(find.byKey(const Key('apply-volume')));
     await t.pumpAndSettle();
@@ -1326,7 +2546,6 @@ void main() {
       'warnOn',
       'warnMode',
       'allOff',
-      'micGain',
       'speakerGain',
     ]);
     await press(LogicalKeyboardKey.escape);
@@ -1533,8 +2752,17 @@ void main() {
             .selected,
         {12},
       );
-      await t.tap(find.text('1 格'));
-      await t.pumpAndSettle();
+      final firstVideo = find.byWidgetPredicate(
+        (w) => w is RobotVideo && w.sn == 'TEST-0',
+      );
+      final firstElement = t.element(firstVideo);
+      for (final count in [9, 4, 16, 1]) {
+        await t.tap(find.text('$count 格'));
+        await t.pump();
+        expect(t.element(firstVideo), same(firstElement));
+        await t.pumpAndSettle();
+        expect(t.element(firstVideo), same(firstElement));
+      }
       expect(_feeds(t), ['TEST-0']);
       expect(
         t.widget<RobotVideo>(find.byType(RobotVideo)).wallPreview,
@@ -1690,6 +2918,20 @@ void main() {
     expect(t.getSize(video).width, 960);
     expect(find.text('设置'), findsNWidgets(2));
     expect(find.text('镜头切换与校准'), findsNothing);
+    for (final (lens, values) in [
+      (1, ['720p', '30 fps', '1600 kbps']),
+      (2, ['720p', '10 fps', '400 kbps']),
+    ]) {
+      for (final (i, value) in values.indexed) {
+        expect(
+          find.descendant(
+            of: find.byKey(ValueKey('camera-$lens-$i')),
+            matching: find.text(value),
+          ),
+          findsOneWidget,
+        );
+      }
+    }
     final picker = find.byKey(const ValueKey('camera-1-2'));
     await t.ensureVisible(picker);
     await t.tap(picker);
@@ -1716,7 +2958,7 @@ void main() {
     await t.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('设置双标签保持绿色，关闭时恢复；参数按确认快照依次写入', (t) async {
+  testWidgets('设置标签保持绿色，关闭时恢复；参数按确认快照依次写入', (t) async {
     final robot = await _start(t, enter: true);
     final button = find.byKey(const Key('desktop-settings'));
     Color? color() => t

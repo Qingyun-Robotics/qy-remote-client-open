@@ -4,7 +4,7 @@
 
 The MIT license for the app source and documentation does not cover the proprietary QyRobot SDK binary. SDK usage and distribution are subject to separate terms from the publisher.
 
-配套 Flutter 示例版本为 2.2.0（126）。详见 [SDK 1.3.0 接口指南](../../../docs/SDK-1.3.0.md)和[维护功能配置](../../../README.md#启用获授权的维护功能)。
+配套 Flutter 示例版本为 2.2.0（191）。详见 [SDK 1.3.0 接口指南](../../../docs/SDK-1.3.0.md)和[维护功能配置](../../../README.md#启用获授权的维护功能)。
 
 [第三方组件](../../../docs/第三方组件.md)保留各自的许可证。可在仓库根目录执行以下命令校验 AAR。
 

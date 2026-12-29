@@ -699,7 +699,7 @@ class _DeviceCard extends StatelessWidget {
                               const Icon(Icons.battery_std_rounded, color: _mint, size: 15),
                               Text(
                                 '$percent%',
-                                style: const TextStyle(color: _mint, fontSize: 12),
+                                style: const TextStyle(color: Colors.white, fontSize: 12),
                               ),
                             ],
                           ],

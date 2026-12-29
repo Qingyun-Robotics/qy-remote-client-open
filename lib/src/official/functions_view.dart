@@ -2,11 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../branding.dart';
 import '../robot.dart';
 import '../control.dart';
 import 'control/control_workspace.dart';
+import 'control/floating_joystick.dart' show VirtualJoystickPreference;
+import 'password_dialog.dart';
 import 'monitor_wall.dart';
 import 'login_view.dart';
 import 'patrol_dog_render.dart';
@@ -48,6 +51,8 @@ class _FunctionsViewState extends State<FunctionsView>
   // Only model labels from this signed-in view survive a disconnect.
   // Never retain a chassis object, serial number, motion grant or telemetry.
   final _lastModels = <String, String>{};
+  Map<String, BodyProduct> _bodyProducts = {};
+  bool _bodyProductsReady = false;
   final _latest = ValueNotifier<List<RobotDevice>>([]);
   List<RobotDevice> get _devices => _latest.value;
   set _devices(List<RobotDevice> next) => _latest.value = next;
@@ -68,6 +73,7 @@ class _FunctionsViewState extends State<FunctionsView>
       state != null &&
       state != AppLifecycleState.resumed &&
       !(widget.robot.isDesktop && state == AppLifecycleState.inactive);
+  Widget? _entryPicture, _checkingPicture;
   bool _busy = false, _hidden = false, _paused = false;
   int _visibilityEpoch = 0;
 
@@ -79,6 +85,7 @@ class _FunctionsViewState extends State<FunctionsView>
     WidgetsBinding.instance.addObserver(this);
     unawaited(_loadOrder());
     _initialAliases = _loadAliases();
+    unawaited(_loadBodyProducts());
     final updater = widget.robot.appUpdater;
     if (updater != null) unawaited(_checkSoftware(updater));
     _timer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh());
@@ -161,6 +168,58 @@ class _FunctionsViewState extends State<FunctionsView>
     }
   }
 
+  Future<void> _loadBodyProducts() async {
+    if (!widget.robot.isDesktop && !widget.robot.demo) return;
+    final account = _cloudUser;
+    try {
+      final raw = await widget.robot.readPreferences('bodyProducts');
+      final saved = raw == null ? const {} : jsonDecode(raw);
+      if (!mounted ||
+          !_timer.isActive ||
+          account != _cloudUser ||
+          saved is! Map)
+        return;
+      final products = <String, BodyProduct>{};
+      for (final e in saved.entries) {
+        final product = BodyProduct.values
+            .where((v) => v.name == e.value)
+            .firstOrNull;
+        if (product != null &&
+            e.key is String &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(e.key)) {
+          products[e.key] = product;
+        }
+      }
+      _bodyProductsReady = true;
+      _applyBodyProducts(products);
+    } on Exception {
+      // Automatic identification does not depend on local preferences.
+    }
+  }
+
+  void _applyBodyProducts(Map<String, BodyProduct> products) {
+    setState(() {
+      _bodyProducts = products;
+      _devices = _ordered(_devices);
+    });
+  }
+
+  Future<void> _saveProduct(String key, BodyProduct? choice) async {
+    final next = {..._bodyProducts};
+    if (choice == null) {
+      next.remove(key);
+    } else {
+      next[key] = choice;
+    }
+    final user = _cloudUser;
+    await widget.robot.writePreferences(
+      'bodyProducts',
+      jsonEncode(next.map((key, product) => MapEntry(key, product.name))),
+    );
+    if (mounted && _timer.isActive && user == _cloudUser)
+      _applyBodyProducts(next);
+  }
+
   Future<void> _loadAliases() async {
     try {
       final aliases = await widget.robot.readDeviceAliases();
@@ -174,10 +233,16 @@ class _FunctionsViewState extends State<FunctionsView>
   }
 
   List<RobotDevice> _ordered(List<RobotDevice> devices) {
-    final bySn = {
-      for (final item in devices)
-        item.sn: item.withAlias('', lastModel: _lastModels[item.sn]),
-    };
+    final bySn = <String, RobotDevice>{};
+    for (final item in devices) {
+      final device = item.withAlias(
+        '',
+        lastModel: _lastModels[item.sn],
+        products: _bodyProducts,
+      );
+      if (device.dogModel case final model?) _lastModels[item.sn] = model;
+      bySn[item.sn] = device;
+    }
     return [
       for (final sn in _order)
         if (bySn.remove(sn) case final device?) device,
@@ -244,9 +309,6 @@ class _FunctionsViewState extends State<FunctionsView>
       setState(() {
         final present = next.map((d) => d.sn).toSet();
         _lastModels.removeWhere((sn, _) => !present.contains(sn));
-        for (final device in next) {
-          if (device.dogModel case final model?) _lastModels[device.sn] = model;
-        }
         _devices = _ordered(next);
         _failed = false;
       });
@@ -350,6 +412,7 @@ class _FunctionsViewState extends State<FunctionsView>
     required String title,
     required Widget content,
     required String action,
+    double contentWidth = 420,
     bool danger = false,
     bool duringTransfer = false,
   }) async {
@@ -369,7 +432,7 @@ class _FunctionsViewState extends State<FunctionsView>
             horizontal: 18,
             vertical: 12,
           ),
-          constraints: const BoxConstraints(maxWidth: 480),
+          constraints: BoxConstraints(maxWidth: contentWidth + 60),
           title: Row(
             children: [
               Icon(
@@ -393,7 +456,7 @@ class _FunctionsViewState extends State<FunctionsView>
               ),
             ],
           ),
-          content: SizedBox(width: 420, child: content),
+          content: SizedBox(width: contentWidth, child: content),
           actions: [
             TextButton(
               autofocus: true,
@@ -439,11 +502,43 @@ class _FunctionsViewState extends State<FunctionsView>
     }
   }
 
+  Future<void> _changePassword() async {
+    if (_busy || _hidden || _dialog != null || !_timer.isActive) return;
+    setState(() => _busy = true);
+    PasswordChangeResult? result;
+    try {
+      // Prevent a concurrent roster refresh from closing the settings route
+      // between token invalidation and the password-change response.
+      result = await showDialog<PasswordChangeResult>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => PasswordDialog(
+          robot: widget.robot,
+          account: _cloudUser ?? widget.account,
+        ),
+      );
+    } finally {
+      if (mounted && _timer.isActive) setState(() => _busy = false);
+    }
+    if (!mounted || !_timer.isActive || result == null) return;
+    if (result == PasswordChangeResult.expired) {
+      await _leave(expired: true);
+      return;
+    }
+    _notify(
+      result == PasswordChangeResult.changed
+          ? '密码已更改，请使用新密码重新登录'
+          : '密码已更改，本机旧密码未能清除。请取消勾选记住密码，再输入新密码登录',
+    );
+    await _leave(expired: false);
+  }
+
   void _openSettings() {
     _openPage(
       (context) => _AppSettingsPage(
         account: _cloudUser ?? widget.account,
         robot: widget.robot,
+        onChangePassword: _changePassword,
         onLogout: () => _confirm(),
       ),
     );
@@ -466,17 +561,45 @@ class _FunctionsViewState extends State<FunctionsView>
 
   Future<void> _openDevicePage(RobotDevice device) async {
     RobotDevice? requested;
+    // Roster polling also runs while the OTA detail route is open. Reuse
+    // the selected page when neither its data nor its permissions changed.
+    _DeviceSettingsPage? page;
+    var modelSettingsReady = _bodyProductsReady;
     await _openPage(
       (context) => ValueListenableBuilder<List<RobotDevice>>(
         valueListenable: _latest,
-        builder: (context, items, _) => _DeviceSettingsPage(
-          owner: this,
-          device: items.where((item) => item.sn == device.sn).firstOrNull,
-          onControl: (target) {
-            requested = target;
-            Navigator.of(context).pop();
-          },
-        ),
+        builder: (context, items, _) {
+          final current = items
+              .where((item) => item.sn == device.sn)
+              .firstOrNull;
+          final old = page?.device;
+          if (current != null &&
+              old != null &&
+              modelSettingsReady == _bodyProductsReady &&
+              current.name == old.name &&
+              current.alias == old.alias &&
+              current.model == old.model &&
+              current.remark == old.remark &&
+              current.online == old.online &&
+              current.enabled == old.enabled &&
+              current.dog == old.dog &&
+              current.power == old.power &&
+              current.bodyPreference == old.bodyPreference &&
+              current.previousDogModel == old.previousDogModel &&
+              jsonEncode(current.capabilities) ==
+                  jsonEncode(old.capabilities)) {
+            return page!;
+          }
+          modelSettingsReady = _bodyProductsReady;
+          return page = _DeviceSettingsPage(
+            owner: this,
+            device: current,
+            onControl: (target) {
+              requested = target;
+              Navigator.of(context).pop();
+            },
+          );
+        },
       ),
     );
     if (mounted && requested != null) await _confirm(device: requested);
@@ -501,10 +624,24 @@ class _FunctionsViewState extends State<FunctionsView>
     final lan = device != null && widget.robot.usesLan(device.sn);
     final desktopEntry = device != null && widget.robot.isDesktop;
     if (desktopEntry) {
+      if (_checkingPicture != null) return;
       // The tile click is the user's request. Pin it to the visible route,
       // even if a concurrent roster refresh falls back to a cloud preview.
       final epoch = _visibilityEpoch;
-      await _refreshing;
+      final refresh = _refreshing;
+      final picture = refresh != null && !lan
+          ? widget.robot.pendingControlPicture(device.sn)
+          : null;
+      if (picture != null) setState(() => _checkingPicture = picture);
+      try {
+        await refresh;
+      } finally {
+        if (mounted &&
+            picture != null &&
+            identical(_checkingPicture, picture)) {
+          setState(() => _checkingPicture = null);
+        }
+      }
       if (!_visibleAt(epoch) || _busy || _page != null || _dialog != null)
         return;
       if (lan != widget.robot.usesLan(device.sn)) {
@@ -539,6 +676,10 @@ class _FunctionsViewState extends State<FunctionsView>
       return;
     }
     final epoch = _visibilityEpoch;
+    final robot = widget.robot;
+    if (desktopEntry && current != null) {
+      _entryPicture = robot.prepareControlPicture(current.sn);
+    }
     setState(() => _busy = true);
     try {
       if (current != null && !await widget.robot.hasChassisAccess(current)) {
@@ -546,10 +687,16 @@ class _FunctionsViewState extends State<FunctionsView>
         return;
       }
       if (!mounted || _hidden || epoch != _visibilityEpoch) return;
-      // 等待监看控件卸载，再由 SDK 确认释放，最后打开独占控制页。
+      // Unmount the wall first. Desktop may drain read-only rooms while
+      // obtaining a new grant, but never reuse their authorization.
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
-      await widget.robot.stopMonitors();
+      if (!mounted || (desktopEntry && (_hidden || epoch != _visibilityEpoch)))
+        return;
+      if (desktopEntry && current != null && !lan) {
+        await robot.stopWallForControl(current.sn);
+      } else {
+        await robot.stopMonitors();
+      }
       if (!mounted) return;
       if (current == null) {
         await _leave(expired: false);
@@ -568,6 +715,8 @@ class _FunctionsViewState extends State<FunctionsView>
         _notify(error is RobotException ? error.message : '切换会话失败，请重试');
       }
     } finally {
+      if (desktopEntry) robot.cancelControlPicture();
+      _entryPicture = null;
       if (mounted && _timer.isActive) {
         setState(() {
           _busy = false;
@@ -677,7 +826,7 @@ class _FunctionsViewState extends State<FunctionsView>
     } else if (!previous.sameConsole(next)) {
       _notify('底盘信息已变化，请重新核对设备');
     } else {
-      return next;
+      return next.withAlias(next.alias, products: _bodyProducts);
     }
     return null;
   }
@@ -720,9 +869,11 @@ class _FunctionsViewState extends State<FunctionsView>
       if (_cloudUser == null) {
         _cloudUser = name;
         _lastModels.clear();
+        _bodyProducts = {};
+        _bodyProductsReady = false;
         _order = [];
         _aliases = null;
-        await Future.wait([_loadOrder(), _loadAliases()]);
+        await Future.wait([_loadOrder(), _loadAliases(), _loadBodyProducts()]);
       }
       if (!_visibleAt(epoch)) return false;
       // Authentication must never move any other dog off its chosen route.
@@ -751,13 +902,14 @@ class _FunctionsViewState extends State<FunctionsView>
       await widget.robot.stopMonitors();
       if (!_visibleAt(epoch)) return;
       final local = widget.robot.usesLan(device.sn);
-      final choice = await Navigator.of(context).push<bool>(
+      final choice = await Navigator.of(context).push<ConnectionChoice>(
         MaterialPageRoute(
           settings: RouteSettings(
             name: '/control/connection',
             arguments: device,
           ),
           builder: (_) => _DisconnectedControl(
+            peerAuto: widget.robot.peerVideoAuto(device.sn),
             device: device,
             local: local,
             verifyCloud: !local && widget.robot.cloudExpired,
@@ -765,7 +917,15 @@ class _FunctionsViewState extends State<FunctionsView>
         ),
       );
       if (!_visibleAt(epoch) || choice == null) return;
-      await _activateMode(choice, epoch, sn: device.sn);
+      final lan = choice == ConnectionChoice.lan;
+      if (lan != local && !await _activateMode(lan, epoch, sn: device.sn))
+        return;
+      if (!lan && _visibleAt(epoch)) {
+        widget.robot.selectPeerVideo(
+          device.sn,
+          choice == ConnectionChoice.peer,
+        );
+      }
     } catch (e) {
       if (mounted) _notify(e is RobotException ? e.message : '请检查设备连接');
     } finally {
@@ -826,8 +986,8 @@ class _FunctionsViewState extends State<FunctionsView>
   @override
   Widget build(BuildContext context) {
     final lanOnly = widget.robot.lanOnly;
-    return PopScope<void>(
-      canPop: !_busy,
+    final wall = PopScope<void>(
+      canPop: !_busy && _checkingPicture == null,
       child: Scaffold(
         backgroundColor: widget.robot.consoleLayout ? consoleBlack : _paper,
         resizeToAvoidBottomInset: false,
@@ -835,13 +995,23 @@ class _FunctionsViewState extends State<FunctionsView>
           child:
               _hidden ||
                   _page != null ||
-                  (_busy && ModalRoute.isCurrentOf(context) == false)
+                  (_busy &&
+                      _entryPicture == null &&
+                      ModalRoute.isCurrentOf(context) == false)
               ? const SizedBox.shrink()
               : _busy
-              ? Center(
-                  child: CircularProgressIndicator(
-                    color: widget.robot.consoleLayout ? consoleAccent : _accent,
-                  ),
+              ? Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Center(
+                      child: CircularProgressIndicator(
+                        color: widget.robot.consoleLayout
+                            ? consoleAccent
+                            : _accent,
+                      ),
+                    ),
+                    if (_entryPicture != null) _entryPicture!,
+                  ],
                 )
               : MonitorWall(
                   key: ValueKey(_visibilityEpoch),
@@ -868,6 +1038,17 @@ class _FunctionsViewState extends State<FunctionsView>
                 ),
         ),
       ),
+    );
+    if (!widget.robot.isDesktop) return wall;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        wall,
+        if (_checkingPicture != null && !_busy && !_hidden && _timer.isActive)
+          AbsorbPointer(
+            child: ColoredBox(color: Colors.black, child: _checkingPicture),
+          ),
+      ],
     );
   }
 }
@@ -901,11 +1082,13 @@ class _Presence extends StatelessWidget {
 /// A disconnected control page has no input handlers and never starts a lease.
 class _DisconnectedControl extends StatelessWidget {
   const _DisconnectedControl({
+    required this.peerAuto,
     required this.device,
     required this.local,
     required this.verifyCloud,
   });
   final RobotDevice device;
+  final bool? peerAuto;
   final bool local, verifyCloud;
 
   @override
@@ -928,7 +1111,19 @@ class _DisconnectedControl extends StatelessWidget {
             DesktopConnectionMode(
               local: local,
               compact: MediaQuery.sizeOf(context).width < 800,
-              onChanged: (value) => Navigator.pop(context, value),
+              onPressed: () async {
+                final choice = await showDialog<ConnectionChoice>(
+                  context: context,
+                  builder: (dialog) => ConnectionModePicker(
+                    peerAuto: peerAuto,
+                    local: local,
+                    onClose: () => Navigator.pop(dialog),
+                    onSelect: (value) => Navigator.pop(dialog, value),
+                  ),
+                );
+                if (context.mounted && choice != null)
+                  Navigator.pop(context, choice);
+              },
             ),
             const SizedBox(width: 16),
           ],

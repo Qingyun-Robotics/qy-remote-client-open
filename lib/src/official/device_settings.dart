@@ -5,86 +5,130 @@ class _AppSettingsPage extends StatefulWidget {
     required this.account,
     required this.robot,
     required this.onLogout,
+    required this.onChangePassword,
   });
   final String account;
   final RobotSdk robot;
   final VoidCallback onLogout;
+  final VoidCallback onChangePassword;
 
   @override
   State<_AppSettingsPage> createState() => _AppSettingsPageState();
 }
 
-class _AppSettingsPageState extends State<_AppSettingsPage> {
-  late final _version = widget.robot.version();
+class _AppSettingsPageState extends State<_AppSettingsPage>
+    with VirtualJoystickPreference<_AppSettingsPage> {
+  late final _sdkVersion = widget.robot.version();
+  late final _appVersion = PackageInfo.fromPlatform().then((info) {
+    final version = info.version.trim();
+    final build = info.buildNumber.trim();
+    if (version.isEmpty) return null;
+    return build.isEmpty ? version : '$version ($build)';
+  });
 
   @override
   Widget build(BuildContext context) {
     return ControlWorkspace(
       title: '设置',
       child: _SettingsSections(
-        primary: _SettingsSection(
-          title: '账号',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+        primary: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _SettingsSection(
+              title: '账号',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const CircleAvatar(
-                    backgroundColor: ControlWorkspace.surfaceActive,
-                    foregroundColor: ControlWorkspace.accent,
-                    child: Icon(Icons.person_outline),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      widget.account.isEmpty ? '已登录' : widget.account,
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
+                  Row(
+                    children: [
+                      const CircleAvatar(
+                        backgroundColor: ControlWorkspace.surfaceActive,
+                        foregroundColor: ControlWorkspace.accent,
+                        child: Icon(Icons.person_outline),
                       ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          widget.account.isEmpty ? '已登录' : widget.account,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 28),
+                  if (!widget.robot.demo && !widget.robot.lanOnly)
+                    TextButton.icon(
+                      key: const Key('account-change-password'),
+                      onPressed: widget.onChangePassword,
+                      style: TextButton.styleFrom(
+                        foregroundColor: ControlWorkspace.accent,
+                      ),
+                      icon: const Icon(Icons.lock_outline, size: 18),
+                      label: const Text('更改密码'),
                     ),
+                  TextButton.icon(
+                    onPressed: widget.onLogout,
+                    style: TextButton.styleFrom(
+                      foregroundColor: ControlWorkspace.danger,
+                    ),
+                    icon: const Icon(Icons.logout, size: 18),
+                    label: const Text('退出登录'),
                   ),
                 ],
               ),
-              const Divider(height: 28),
-              TextButton.icon(
-                onPressed: widget.onLogout,
-                style: TextButton.styleFrom(
-                  foregroundColor: ControlWorkspace.danger,
-                ),
-                icon: const Icon(Icons.logout, size: 18),
-                label: const Text('退出登录'),
+            ),
+            const SizedBox(height: 16),
+            _SettingsSection(
+              title: '控制',
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [joystickVisibilitySwitch()],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
         secondary: _SettingsSection(
           title: '关于应用',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                appDisplayName,
-                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 6),
-              FutureBuilder<String>(
-                future: _version,
-                builder: (_, value) => Text('SDK 版本　${value.data ?? '暂未获取'}'),
-              ),
-              if (widget.robot.demo) ...[
-                const SizedBox(height: 6),
-                const Text('离线演示', style: TextStyle(color: _muted)),
-              ],
-              TextButton(
-                onPressed: () => showLicensePage(
-                  context: context,
-                  applicationName: appDisplayName,
-                  applicationVersion: '2.2.0 (126)',
-                ),
-                child: const Text('第三方许可'),
-              ),
-            ],
+          child: FutureBuilder<String?>(
+            future: _appVersion,
+            builder: (context, snapshot) {
+              final loading = snapshot.connectionState != ConnectionState.done;
+              final version = snapshot.data ?? (loading ? '读取中…' : '暂未获取');
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    appDisplayName,
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 6),
+                  Text('应用版本　$version'),
+                  const SizedBox(height: 6),
+                  FutureBuilder<String>(
+                    future: _sdkVersion,
+                    builder: (_, value) =>
+                        Text('SDK 版本　${value.data ?? '暂未获取'}'),
+                  ),
+                  if (widget.robot.demo) ...[
+                    const SizedBox(height: 6),
+                    const Text('离线演示', style: TextStyle(color: _muted)),
+                  ],
+                  TextButton(
+                    onPressed: loading
+                        ? null
+                        : () => showLicensePage(
+                            context: context,
+                            applicationName: appDisplayName,
+                            applicationVersion: snapshot.data,
+                          ),
+                    child: const Text('第三方许可'),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -170,7 +214,7 @@ class _SettingsSection extends StatelessWidget {
   }
 }
 
-enum _Section { details, rename, edit, bind, unbind, ota }
+enum _Section { details, rename, bind, unbind, ota }
 
 class _DeviceSettingsPage extends StatefulWidget {
   const _DeviceSettingsPage({
@@ -198,23 +242,64 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   late _Section _section;
   bool _busy = false, _reading = false, _hidden = false;
   bool _submitting = false;
-  ActivationCodeAction _codeAction = ActivationCodeAction.reset;
-  RobotOtaStatus? _ota;
+  final _otaUpdates = ValueNotifier<RobotOtaStatus?>(null);
+  RobotOtaStatus? get _ota => _otaUpdates.value;
+  int _otaRequest = 0;
+  bool _pollingOta = false;
+  bool _allOtaTasks = false;
   SoftwareRelease? _running, _available;
   String? _softwareMessage;
   bool _checking = false;
-  double? _progress;
+  final _progress = ValueNotifier<double?>(null);
   String? _error;
   Timer? _poll;
   String? _pendingCancellation;
   Go2Link? _link;
   int _linkRequest = 0;
+  BoardAddresses? _addresses;
+  int _addressRequest = 0;
+  bool _loadingAddresses = false;
+
+  bool _showAddresses(RobotDevice d) =>
+      robot.isDesktop && !robot.demo && d.model == 'D1';
+
+  Future<void> _readAddresses() async {
+    final d = widget.device;
+    final request = ++_addressRequest;
+    final eligible =
+        d != null &&
+        _showAddresses(d) &&
+        d.boardOnline &&
+        !robot.lanOnly &&
+        !robot.cloudExpired &&
+        !_hidden &&
+        _section == _Section.details;
+    setState(() {
+      _addresses = null;
+      _loadingAddresses = eligible;
+    });
+    if (!eligible) return;
+    BoardAddresses? value;
+    try {
+      value = await robot.boardAddresses(d.sn);
+    } on RobotException catch (e) {
+      if (mounted && request == _addressRequest && e.expired) _failure(e);
+    } finally {
+      if (mounted && request == _addressRequest && widget.device?.sn == d.sn) {
+        setState(() {
+          _loadingAddresses = false;
+          _addresses = value;
+        });
+      }
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _section = widget.binding ? _Section.bind : _Section.details;
+    unawaited(_readAddresses());
     unawaited(_readGo2());
     if (widget.binding && robot.demo) {
       var index = 4;
@@ -230,6 +315,9 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     super.didUpdateWidget(oldWidget);
     final device = widget.device;
     final old = oldWidget.device;
+    if (device?.sn != old?.sn || device?.boardOnline != old?.boardOnline) {
+      unawaited(_readAddresses());
+    }
     if (device?.canManageGo2 != old?.canManageGo2 ||
         device?.boardBoundGo2 != old?.boardBoundGo2 ||
         (device != null && old != null && !device.sameAttachment(old))) {
@@ -267,6 +355,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _hidden = state != AppLifecycleState.resumed;
+    if (_section == _Section.details) unawaited(_readAddresses());
     if (_hidden) {
       _secret.clear();
     } else if (_section == _Section.ota) {
@@ -278,6 +367,8 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
+    _otaUpdates.dispose();
+    _progress.dispose();
     _sn.dispose();
     _name.dispose();
     _remark.dispose();
@@ -289,32 +380,41 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   void _switch(_Section section) {
     if (_busy) return;
     _poll?.cancel();
+    _otaRequest++;
+    _pollingOta = _reading = false;
     _secret.clear();
     if (section == _Section.rename) _name.text = widget.device!.name;
-    if (section == _Section.edit) {
-      _name.text = widget.device!.name;
-      _remark.text = widget.device!.remark;
-    }
     setState(() {
       _error = null;
       _section = section;
-      _codeAction = ActivationCodeAction.reset;
     });
+    if (section == _Section.details) unawaited(_readAddresses());
     if (section == _Section.ota) {
-      _ota = null;
+      _otaUpdates.value = null;
+      _allOtaTasks = false;
       unawaited(_checkApp());
       _readOta();
       _poll = Timer.periodic(const Duration(seconds: 4), (_) {
-        if (_ota?.hasActiveTask == true) _readOta();
+        if (_ota?.hasActiveTask == true) _readOta(background: true);
       });
     }
   }
 
-  bool get _maySubmit => _section == _Section.ota
-      ? widget.device?.canUpgradeBoard == true
-      : _canMaintain;
-  bool get _canMaintain =>
-      widget.binding || widget.device?.supportsMaintenance == true;
+  bool _canUnbind(RobotDevice d) =>
+      robot.deviceUnbindEnabled &&
+      !robot.lanOnly &&
+      !robot.cloudExpired &&
+      d.canUnbind;
+
+  bool _allowed(RobotDevice d) => switch (_section) {
+    _Section.ota => d.canUpgradeBoard,
+    _Section.unbind => _canUnbind(d),
+    _ => d.supportsMaintenance,
+  };
+
+  bool get _maySubmit =>
+      widget.binding || (widget.device != null && _allowed(widget.device!));
+
   void _back() {
     if (_busy) return;
     if (_section == _Section.bind || _section == _Section.details) {
@@ -335,7 +435,35 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
     );
   }
 
-  Future<void> _readOta() async {
+  void _toggleOtaHistory() => setState(() => _allOtaTasks = !_allOtaTasks);
+
+  // During an upgrade the task list and available actions normally stay put.
+  // Rebuild the cards only on a structural change, including the terminal result.
+  bool _sameOtaLayout(RobotOtaStatus? old, RobotOtaStatus next) {
+    if (old == null ||
+        old.currentVersion != next.currentVersion ||
+        old.tasks.length != next.tasks.length ||
+        !next.hasActiveTask)
+      return false;
+    for (var i = 0; i < old.tasks.length; i++) {
+      final a = old.tasks[i], b = next.tasks[i];
+      if (a.id != b.id ||
+          a.finished != b.finished ||
+          (a.finished &&
+              (a.status != b.status ||
+                  a.errorCode != b.errorCode ||
+                  a.updatedAt != b.updatedAt ||
+                  a.version != b.version)))
+        return false;
+    }
+    if (old.releases.length != next.releases.length) return false;
+    for (var i = 0; i < old.releases.length; i++) {
+      if (old.releases[i].version != next.releases[i].version) return false;
+    }
+    return true;
+  }
+
+  Future<void> _readOta({bool background = false}) async {
     final d = widget.device;
     if (d == null ||
         !_maySubmit ||
@@ -344,23 +472,33 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
         _busy ||
         _section != _Section.ota)
       return;
-    setState(() => _reading = true);
+    if (background && _pollingOta) return;
+    final request = ++_otaRequest;
+    bool current() =>
+        mounted &&
+        request == _otaRequest &&
+        _section == _Section.ota &&
+        d.sn == widget.device?.sn;
+    _pollingOta = background;
+    if (!background) setState(() => _reading = true);
     try {
       final state = await robot.otaStatus(d.sn);
-      if (!mounted || _section != _Section.ota || d.sn != widget.device?.sn)
-        return;
-      setState(() {
-        _ota = state;
-        _error = null;
-        if (!state.tasks.any(
-          (task) => task.id == _pendingCancellation && !task.finished,
-        ))
-          _pendingCancellation = null;
-      });
+      if (!current() || (background && (_busy || _hidden))) return;
+      final partial =
+          background && _error == null && _sameOtaLayout(_ota, state);
+      if (!state.tasks.any(
+        (task) => task.id == _pendingCancellation && !task.finished,
+      ))
+        _pendingCancellation = null;
+      _otaUpdates.value = state;
+      if (!partial) setState(() => _error = null);
     } catch (error) {
-      if (mounted && _section == _Section.ota) _failure(error);
+      if (current() && !_busy) _failure(error);
     } finally {
-      if (mounted) setState(() => _reading = false);
+      if (current()) {
+        _pollingOta = false;
+        if (!background) setState(() => _reading = false);
+      }
     }
   }
 
@@ -372,6 +510,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   Future<void> _submit({
     required String title,
     required String description,
+    Widget? details,
     required String button,
     required Future<String?> Function() run,
     bool danger = false,
@@ -391,7 +530,23 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
       final accepted = await owner._showDialog(
         icon: danger ? Icons.warning_amber : Icons.verified_user_outlined,
         title: title,
-        content: Text('SN  $currentSn\n\n$description'),
+        contentWidth: details == null ? 420 : 536,
+        content: details == null
+            ? Text('SN  $currentSn\n\n$description')
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text('SN  $currentSn', style: _caption),
+                  const SizedBox(height: 16),
+                  details,
+                  const Divider(height: 28),
+                  Text(
+                    description,
+                    style: const TextStyle(fontSize: 14, height: 1.45),
+                  ),
+                ],
+              ),
         action: button,
         danger: danger,
       );
@@ -402,13 +557,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
           (!widget.binding && widget.device?.sn != currentSn))
         return;
       if (!widget.binding &&
-          !owner._devices.any(
-            (d) =>
-                d.sn == currentSn &&
-                (_section == _Section.ota
-                    ? d.canUpgradeBoard
-                    : d.supportsMaintenance),
-          ))
+          !owner._devices.any((d) => d.sn == currentSn && _allowed(d)))
         return;
       setState(() => _submitting = true);
       final operation = run();
@@ -418,11 +567,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
       if (!mounted || !owner.mounted || !owner._timer.isActive) return;
       if (message != null) owner._notify(message);
       reload = _section == _Section.ota;
-      if (close) {
-        Navigator.of(context).pop();
-      } else if (_section == _Section.edit) {
-        setState(() => _section = _Section.details);
-      }
+      if (close) Navigator.of(context).pop();
     } catch (error) {
       _failure(error);
     } finally {
@@ -450,7 +595,6 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
   void _save() {
     final sn = _sn.text.trim().toUpperCase();
     final remark = _remark.text.trim();
-    final name = _name.text.trim();
     final d = widget.device;
     if (widget.binding) {
       if (!robot.demo &&
@@ -475,41 +619,14 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
           return '已绑定设备';
         },
       );
-    } else if (d != null && _section == _Section.edit) {
-      if (name.isEmpty) {
-        setState(() => _error = '请填写设备名称');
-        return;
-      }
-      if (name == d.name && remark == d.remark) {
-        setState(() => _error = '资料没有变化');
-        return;
-      }
-      _submit(
-        title: '保存修改？',
-        description:
-            '设备名称　$name\n备注　${remark.isEmpty ? '清空' : remark}\n请确认以上资料。',
-        button: '确认保存',
-        refresh: true,
-        run: () async {
-          await robot.updateDevice(
-            d.sn,
-            name: name == d.name ? null : name,
-            remark: remark == d.remark ? null : remark,
-            confirmed: true,
-          );
-          return '设备资料已更新';
-        },
-      );
     } else if (d != null && _section == _Section.unbind) {
       if (!robot.demo && _secret.text.isEmpty) {
         setState(() => _error = '请输入当前账号密码');
         return;
       }
-      final reset = _codeAction == ActivationCodeAction.reset;
       _submit(
         title: '确认解绑？',
-        description:
-            '将解除当前账号与「${_deviceName(d)}」的绑定。\n${reset ? '原激活码将失效，请向管理员获取新码。' : '原激活码仍可用，持有人可重新绑定。'}',
+        description: '将解除当前账号与「${_deviceName(d)}」的绑定。\n解绑后保留原激活码，可用于再次绑定。',
         button: '确认解绑',
         danger: true,
         refresh: true,
@@ -518,7 +635,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
           await robot.unbindDevice(
             d.sn,
             password: _secret.text,
-            activationCodeAction: _codeAction,
+            activationCodeAction: ActivationCodeAction.reuse,
             confirmed: true,
           );
           return '设备已解绑';
@@ -529,8 +646,23 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
 
   void _start(RobotDevice device, RobotRelease release) {
     _submit(
-      title: '更新至 ${release.version}？',
-      description: '升级将中断视频和控制。请确认设备已停止运动、供电和网络稳定，其他操作员已退出监看和控制。离开此页不会取消升级。',
+      title: '上装更新至 ${release.version}？',
+      details: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '更新说明',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            release.notes.isEmpty ? '暂无更新说明' : release.notes,
+            style: const TextStyle(fontSize: 15, height: 1.55),
+          ),
+        ],
+      ),
+      description: '升级会中断视频和控制。请停稳禁动，确保供电和网络稳定，并让所有人退出监看和控制。离开页面不会取消升级。',
       button: '确认更新',
       danger: true,
       run: () async {
@@ -545,6 +677,60 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
         return '升级任务已提交，请查看设备回报';
       },
     );
+  }
+
+  Future<void> _otaFeedback(RobotDevice device, RobotOtaTask task) async {
+    final sn = device.sn;
+    final suffix = sn.length > 4 ? sn.substring(sn.length - 4) : sn;
+    final summary = [
+      '上装尾号 $suffix · 目标版本 ${task.version}',
+      '${task.label} ${task.progress}% · ${_time(task.updatedAt)}',
+      if (task.problem case final problem?) problem,
+      '任务编号 ${task.id}',
+    ].join('\n');
+    var detail = '';
+    final copy = await owner._showDialog(
+      title: '升级问题反馈',
+      icon: Icons.feedback_outlined,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(summary, style: const TextStyle(fontSize: 14, height: 1.5)),
+          const SizedBox(height: 14),
+          TextField(
+            decoration: const InputDecoration(
+              labelText: '遇到了什么问题？（选填）',
+              border: OutlineInputBorder(),
+            ),
+            minLines: 2,
+            maxLines: 4,
+            maxLength: 500,
+            onChanged: (text) => detail = text,
+          ),
+          const Text(
+            '复制后可发给维护人员，不会自动上传。',
+            style: TextStyle(color: _muted, fontSize: 14),
+          ),
+        ],
+      ),
+      action: '复制反馈',
+    );
+    if (!copy || !mounted || _hidden || widget.device?.sn != sn) return;
+    try {
+      await Clipboard.setData(
+        ClipboardData(
+          text: [
+            '上装升级问题反馈',
+            summary,
+            if (detail.trim().isNotEmpty) detail.trim(),
+          ].join('\n'),
+        ),
+      );
+      if (mounted) owner._notify('已复制升级反馈，可发给维护人员');
+    } catch (_) {
+      if (mounted) owner._notify('复制失败，请稍后重试');
+    }
   }
 
   void _cancel(RobotDevice device, RobotOtaTask task) {
@@ -640,15 +826,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
             style: const TextStyle(fontWeight: FontWeight.w600),
           ),
         const SizedBox(height: 16),
-        if (_section == _Section.edit)
-          TextField(
-            key: const Key('device-name'),
-            controller: _name,
-            enabled: !_busy,
-            maxLength: 100,
-            decoration: const InputDecoration(labelText: '设备名称'),
-          )
-        else if (!robot.demo)
+        if (!robot.demo)
           TextField(
             key: const Key('device-secret'),
             controller: _secret,
@@ -663,28 +841,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
               labelText: unbind ? '当前账号密码' : '8 位设备激活码',
             ),
           ),
-        if (unbind) ...[
-          DropdownButtonFormField<ActivationCodeAction>(
-            initialValue: _codeAction,
-            isExpanded: true,
-            decoration: const InputDecoration(labelText: '解绑后的激活码'),
-            items: const [
-              DropdownMenuItem(
-                value: ActivationCodeAction.reset,
-                child: Text('作废原码并重新生成'),
-              ),
-              DropdownMenuItem(
-                value: ActivationCodeAction.reuse,
-                child: Text('保留原码供再次绑定'),
-              ),
-            ],
-            onChanged: _busy
-                ? null
-                : (mode) {
-                    if (mode != null) setState(() => _codeAction = mode);
-                  },
-          ),
-        ] else
+        if (!unbind)
           TextField(
             key: const Key('device-remark'),
             controller: _remark,
@@ -698,13 +855,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
           style: FilledButton.styleFrom(
             backgroundColor: unbind ? const Color(0xffbd3d3e) : consoleTeal,
           ),
-          child: Text(
-            widget.binding
-                ? '绑定'
-                : unbind
-                ? '解绑'
-                : '保存修改',
-          ),
+          child: Text(unbind ? '解绑' : '绑定'),
         ),
       ],
     );
@@ -766,9 +917,9 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
         action: '下载并安装',
       );
       if (!accepted || !canOpen()) return;
-      setState(() => _progress = 0);
+      setState(() => _progress.value = 0);
       final result = await updater.install(release, (value) {
-        if (mounted) setState(() => _progress = value);
+        if (mounted) _progress.value = value;
       }, canOpen);
       if (mounted) setState(() => _softwareMessage = result);
     } catch (e) {
@@ -782,7 +933,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
       if (mounted)
         setState(() {
           _busy = false;
-          _progress = null;
+          _progress.value = null;
         });
     }
   }
@@ -795,7 +946,6 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
       _Section.details => '设备管理',
       _Section.rename => '修改设备名称',
       _Section.bind => '绑定设备',
-      _Section.edit => '编辑资料',
       _Section.ota => 'OTA 升级',
       _Section.unbind => '解绑设备',
     };
@@ -854,7 +1004,7 @@ class _DeviceSettingsPageState extends State<_DeviceSettingsPage>
                 ? _otaDashboard(context, current!)
                 : (_section == _Section.rename
                       ? current?.canRename != true
-                      : !_canMaintain)
+                      : !_maySubmit)
                 ? const Center(child: Text('此设备没有维护权限'))
                 : SingleChildScrollView(
                     key: ValueKey(_section),

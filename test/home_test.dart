@@ -40,7 +40,7 @@ Future<void> _demo(WidgetTester tester, Size size) async {
   await tester.tap(find.text('体验演示'));
   await _frame(tester);
   expect(find.text('巡检一号'), findsOneWidget);
-  expect(find.text('智身 XG 在线'), findsOneWidget);
+  expect(find.text('智身 ZSL-1 在线'), findsOneWidget);
   expect(tester.takeException(), isNull);
 }
 

@@ -1,6 +1,6 @@
 part of 'robot.dart';
 
-/// 重置会使原激活码失效。保留原码时，持有人仍可使用它重新绑定。
+/// 解绑固定使用 reuse。保留 reset 枚举值以兼容旧版 SDK 调用。
 enum ActivationCodeAction { reset, reuse }
 
 class RobotRelease {
@@ -8,8 +8,9 @@ class RobotRelease {
     required this.id,
     required this.version,
     required this.size,
+    this.notes = '',
   });
-  final String id, version;
+  final String id, version, notes;
   final int size;
 }
 
@@ -19,11 +20,11 @@ class RobotOtaTask {
     required this.version,
     required this.status,
     required this.progress,
-    this.notes = '',
+    this.errorCode = '',
     this.updatedAt,
     this.lastReportedAt,
   });
-  final String id, version, status, notes;
+  final String id, version, status, errorCode;
   final int progress;
   final DateTime? updatedAt, lastReportedAt;
 
@@ -40,6 +41,26 @@ class RobotOtaTask {
     'downloading',
     'verifying',
   }.contains(status);
+
+  // Use known outcomes only. The raw device message may contain private logs.
+  String? get problem => switch (status) {
+    'rollback_failed' => '请保持禁动，联系维护人员检查上装。',
+    'rolled_back' => '请核对上装当前版本。',
+    'failed' => switch (errorCode) {
+      'NO_SPACE' => '上装存储空间不足。',
+      'SIGNATURE_INVALID' => '更新包签名验证失败。',
+      'CHECKSUM_MISMATCH' ||
+      'PACKAGE_SIZE_MISMATCH' ||
+      'PACKAGE_METADATA_MISMATCH' => '更新包与发布清单不符。',
+      'SEQUENCE_NOT_INCREASING' ||
+      'VERSION_ALREADY_INSTALLED' => '目标版本未高于当前版本，请刷新。',
+      'ROLLOUT_DENIED' => '此版本未向该上装开放。',
+      'OTA_RESULT_UNCONFIRMED' => '缺少完成回执，请核对上装版本。',
+      'UPDATE_FAILED' => '请联系维护人员检查安装日志。',
+      _ => '请核对上装版本，必要时反馈任务信息。',
+    },
+    _ => null,
+  };
 
   String get label =>
       const {
@@ -85,6 +106,7 @@ class RobotOtaStatus {
               id: item['id'] as String,
               version: item['version'] as String,
               size: item['size'] as int,
+              notes: (item['notes'] as String? ?? '').trim(),
             ),
         ],
         tasks: [
@@ -94,7 +116,7 @@ class RobotOtaStatus {
               version: item['version'] as String,
               status: item['status'] as String,
               progress: item['progress'] as int,
-              notes: (item['notes'] as String? ?? '').trim(),
+              errorCode: item['errorCode'] as String? ?? '',
               updatedAt: DateTime.tryParse(item['updatedAt'] as String? ?? ''),
               lastReportedAt: DateTime.tryParse(
                 item['lastReportedAt'] as String? ?? '',
@@ -114,11 +136,12 @@ final _sampleUpdates = Expando<Map<String, _DemoUpdate>>();
 class _DemoUpdate {
   static const target = RobotRelease(
     id: 'demo-update',
-    version: '0.1.23',
+    version: '0.1.37',
     size: 8388608,
+    notes: '演示升级。优化摇杆操作和双摄画面。',
   );
   final history = <RobotOtaTask>[];
-  String installed = '0.1.22';
+  String installed = '0.1.36';
   DateTime? started;
 
   RobotOtaStatus read(bool online) {
@@ -137,7 +160,6 @@ class _DemoUpdate {
         id: start.microsecondsSinceEpoch.toString(),
         version: target.version,
         status: phase,
-        notes: '演示升级。上装网络地址变化后自动恢复局域网直连服务。',
         progress: percent,
         updatedAt: now,
         lastReportedAt: now,
@@ -376,7 +398,6 @@ extension DeviceTools on RobotSdk {
         id: task.id,
         version: task.version,
         status: 'cancelled',
-        notes: task.notes,
         progress: task.progress,
         updatedAt: DateTime.now(),
       );

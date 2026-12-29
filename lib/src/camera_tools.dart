@@ -5,17 +5,70 @@ class CameraQuality {
   const CameraQuality(this.resolution, this.fps, this.kbps);
 
   final int resolution, fps, kbps;
-  static const resolutions = [480, 720, 1080];
-  static const frameRates = [15, 30, 60];
-  static const bitrates = [400, 800, 1200, 1600, 2400, 3200, 4000];
+  static const resolutions = [720, 1080];
+  static const frameRates = [10, 15, 30];
+  static const singleFrameRates = [15, 30, 60];
+  static const bitrates = [400, 800, 1200, 1600];
+
+  static const sideResolutions = [480, 720, 1080];
+  static const sideFrameRates = [10, 15, 30, 60];
+  static const sideBitrates = [
+    400,
+    800,
+    1200,
+    1600,
+    2000,
+    2400,
+    2800,
+    3200,
+    3600,
+    4000,
+  ];
+
+  static bool isSide(String direction) =>
+      direction == 'left' || direction == 'right';
+
+  static List<int> resolutionsFor(String direction) =>
+      isSide(direction) ? sideResolutions : resolutions;
+  static List<int> ratesFor(String direction) =>
+      isSide(direction) ? sideFrameRates : frameRates;
+  static List<int> bitratesFor(String direction) =>
+      isSide(direction) ? sideBitrates : bitrates;
+
+  bool allowedFor(String direction) =>
+      resolutionsFor(direction).contains(resolution) &&
+      ratesFor(direction).contains(fps) &&
+      bitratesFor(direction).contains(kbps);
+
+  static CameraQuality forLens(String direction, CameraQuality? saved) {
+    final fallback = switch (direction) {
+      'front' => const CameraQuality(720, 30, 1600),
+      'rear' => const CameraQuality(720, 10, 400),
+      _ => const CameraQuality(720, 15, 1200),
+    };
+    if (saved == null) return fallback;
+    // The previous generation allowed 480p, 60 fps and extended bitrates.
+    // Keep the original readback, but never feed an invalid item to a picker.
+    return CameraQuality(
+      resolutionsFor(direction).contains(saved.resolution)
+          ? saved.resolution
+          : fallback.resolution,
+      ratesFor(direction).contains(saved.fps) ? saved.fps : fallback.fps,
+      bitratesFor(direction).contains(saved.kbps) ? saved.kbps : fallback.kbps,
+    );
+  }
+
   static const singleResolutions = [360, 480, 720, 1080];
   static const singleBitrates = [0, 500, 1000, 2000, 3000];
 
-  Map<String, Object> _arguments({bool legacy = false}) {
-    if (!(legacy ? singleResolutions : resolutions).contains(resolution) ||
-        !frameRates.contains(fps) ||
-        legacy && resolution == 1080 && fps != 30 ||
-        !(legacy ? singleBitrates : bitrates).contains(kbps)) {
+  Map<String, Object> _arguments({String? direction, bool legacy = false}) {
+    final valid = legacy
+        ? singleResolutions.contains(resolution) &&
+              singleFrameRates.contains(fps) &&
+              (resolution != 1080 || fps == 30) &&
+              singleBitrates.contains(kbps)
+        : direction != null && allowedFor(direction);
+    if (!valid) {
       throw const RobotException('不支持该画质组合');
     }
     return {'resolution': resolution, 'fps': fps, 'kbps': kbps};
@@ -170,7 +223,12 @@ extension CameraTools on RobotSdk {
     return _settings('cameraQuality', {
       'stamp': current._stamp,
       'number': number,
-      if (target == null) 'automatic': true else 'target': target._arguments(),
+      if (target == null)
+        'automatic': true
+      else
+        'target': target._arguments(
+          direction: current.cameras[number - 1].direction,
+        ),
     });
   }
 

@@ -27,6 +27,18 @@ class _DelayedStop extends RobotSdk {
 }
 
 void main() {
+  test('前后镜头按方向取默认值，旧档位不进入菜单', () {
+    expect(CameraQuality.resolutions, [720, 1080]);
+    expect(CameraQuality.frameRates, [10, 15, 30]);
+    expect(CameraQuality.bitrates, [400, 800, 1200, 1600]);
+    for (final saved in [null, const CameraQuality(480, 60, 3200)]) {
+      final f = CameraQuality.forLens('front', saved);
+      final r = CameraQuality.forLens('rear', saved);
+      expect([f.resolution, f.fps, f.kbps], [720, 30, 1600]);
+      expect([r.resolution, r.fps, r.kbps], [720, 10, 400]);
+    }
+  });
+
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   const channel = MethodChannel('com.qyrobot.sdk/v1');
@@ -76,11 +88,11 @@ void main() {
     expect(s.cameras.first.target?.kbps, 3200);
     expect(s.cameras.first.negotiated?.fps, 29.97);
     expect(s.cameras.first.negotiated?.kbps, 1600);
-    await robot.cameraQuality(s, 1, const CameraQuality(1080, 60, 4000));
+    await robot.cameraQuality(s, 1, const CameraQuality(1080, 10, 1600));
     expect(calls.last.arguments['target'], {
       'resolution': 1080,
-      'fps': 60,
-      'kbps': 4000,
+      'fps': 10,
+      'kbps': 1600,
     });
     await robot.cameraQuality(s, 1, null);
     expect(calls.last.arguments['automatic'], true);
@@ -153,11 +165,132 @@ void main() {
     expect((await status())['choices'], isNot(contains('left')));
     await expectLater(robot.camera('left'), error);
     await expectLater(robot.cameraQuality(first, 1, null), error);
-    await robot.cameraQuality(next, 1, const CameraQuality(720, 30, 2400));
-    expect((await robot.cameraInfo()).cameras.first.target?.kbps, 2400);
+    await robot.cameraQuality(next, 1, const CameraQuality(720, 10, 400));
+    expect((await robot.cameraInfo()).cameras.first.target?.kbps, 400);
     await robot.leave();
     expect((await status())['pip'], false);
     expect(calls, isEmpty);
+  });
+
+  test('左右摄各 120 组，前后摄保留 24 组', () async {
+    final info = await robot.cameraInfo();
+    for (final side in ['left', 'right']) {
+      final number = info.cameras
+          .firstWhere((lens) => lens.direction == side)
+          .number;
+      var count = 0;
+      for (final h in [480, 720, 1080]) {
+        for (final fps in [10, 15, 30, 60]) {
+          for (var rate = 400; rate <= 4000; rate += 400) {
+            final q = CameraQuality(h, fps, rate);
+            await robot.cameraQuality(info, number, q);
+            expect(calls.last.arguments['number'], number);
+            expect(calls.last.arguments['target'], {
+              'resolution': h,
+              'fps': fps,
+              'kbps': rate,
+            });
+            expect(CameraQuality.forLens(side, q).toString(), q.toString());
+            count++;
+          }
+        }
+      }
+      expect(count, 120);
+    }
+    for (final n in [1, 2]) {
+      for (final q in [
+        const CameraQuality(480, 10, 400),
+        const CameraQuality(720, 60, 400),
+        const CameraQuality(1080, 30, 2000),
+      ]) {
+        await expectLater(robot.cameraQuality(info, n, q), error);
+      }
+    }
+  });
+
+  testWidgets('掌机在左右镜头推流状态不同时分别修改参数，保存后可优先指定开启的镜头', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(800, 360);
+    addTearDown(t.view.reset);
+    final r = _Console(true);
+    await r.login('demo', 'demo');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'cameraQuality') {
+        final index = (call.arguments['number'] as int) - 1;
+        ((inventory['cameras'] as List)[index] as Map)['target'] =
+            call.arguments['target'];
+      }
+      return inventory;
+    });
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CameraPanel(
+            robot: r,
+            cameras: const {
+              'current': 'front',
+              'choices': ['front', 'rear', 'left'],
+              'canGrid': true,
+            },
+            onSelect: (_) {},
+            onError: (e) => fail(e.message),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    Future<void> tapKey(String key) async {
+      final button = find.byKey(ValueKey(key));
+      await t.ensureVisible(button);
+      await t.pumpAndSettle();
+      await t.tap(button);
+      await t.pumpAndSettle();
+    }
+
+    Future<void> choose(String key, String value) async {
+      await tapKey(key);
+      final item = find.descendant(
+        of: find.byType(MenuItemButton),
+        matching: find.text(value),
+      );
+      await t.ensureVisible(item);
+      await t.pumpAndSettle();
+      await t.tap(item);
+      await t.pumpAndSettle();
+    }
+
+    await choose('camera-3-0', '480p');
+    await choose('camera-3-1', '10 fps');
+    await choose('camera-3-2', '4000 kbps');
+    await choose('camera-4-0', '1080p');
+    await choose('camera-4-1', '60 fps');
+    await choose('camera-4-2', '2800 kbps');
+    expect(calls.map((e) => e.method), ['cameraInfo']);
+    await tapKey('apply-camera');
+    expect(calls.map((e) => e.method), [
+      'cameraInfo',
+      'stop',
+      'cameraQuality',
+      'cameraQuality',
+    ]);
+    expect(calls[2].arguments['target'], {
+      'resolution': 480,
+      'fps': 10,
+      'kbps': 4000,
+    });
+    expect(calls[3].arguments['target'], {
+      'resolution': 1080,
+      'fps': 60,
+      'kbps': 2800,
+    });
+    expect(find.byKey(const Key('focus-right')), findsNothing);
+    await tapKey('focus-left');
+    expect(calls.last.method, 'cameraFocus');
+    expect(calls.last.arguments['number'], 3);
+    await tapKey('focus-clear');
+    expect(calls.last.arguments['number'], 0);
+    expect(t.takeException(), isNull);
   });
 
   for (final phone in [true, false]) {

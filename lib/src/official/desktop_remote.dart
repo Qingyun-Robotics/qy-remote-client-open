@@ -6,7 +6,9 @@ const _desktopWindow = MethodChannel('cn.qyrobot.remotecontrol/window');
 /// existing session, motion interlocks, release and acknowledgement paths.
 extension _DesktopRemote on _ControlPageState {
   bool get _settingsVisible =>
-      _overlay == _OverlayPanel.camera || _overlay == _OverlayPanel.volume;
+      _overlay == _OverlayPanel.camera ||
+      _overlay == _OverlayPanel.volume ||
+      _overlay == _OverlayPanel.joysticks;
   bool get _canOpen => _idle && _ready;
   bool get _offerReset =>
       !_upperOnly &&
@@ -120,10 +122,11 @@ extension _DesktopRemote on _ControlPageState {
                                 _canOpen &&
                                 _overlay == null)
                               _gridTargets(cams!),
-                            if (_upperOnly ||
-                                _movable ||
-                                _boardLatched ||
-                                _allows('joystick')) ...[
+                            if (showVirtualJoysticks &&
+                                (_upperOnly ||
+                                    _movable ||
+                                    _boardLatched ||
+                                    _allows('joystick'))) ...[
                               for (final side in [0, 1]) _dial(side, size),
                             ],
                             if (cams?['pip'] == true &&
@@ -180,10 +183,13 @@ extension _DesktopRemote on _ControlPageState {
                               ),
                             if (_overlay == _OverlayPanel.network)
                               _networkDialog(size)
+                            else if (_overlay == _OverlayPanel.connection)
+                              _connectionPicker()
                             else if (_overlay != null)
                               _floatingTools(size),
                             if (hint.isNotEmpty &&
                                 !_confirmReset &&
+                                _overlay != _OverlayPanel.connection &&
                                 _overlay != _OverlayPanel.network)
                               Positioned(
                                 top: 12,
@@ -241,6 +247,116 @@ extension _DesktopRemote on _ControlPageState {
     ),
   );
 
+  Widget _uplinkBar(String? state) {
+    final data = _ready ? _uplinks : null;
+    final pending = switch (state) {
+      'switching' => '切换中',
+      'confirming' => '确认中',
+      _ => null,
+    };
+    Widget badge(bool wifi) {
+      final id = wifi ? 'wifi' : 'cellular';
+      final online = (wifi ? data?.wifiOnline : data?.cellularOnline) == true;
+      final active = online && data?.network == id;
+      final name = wifi
+          ? 'Wi-Fi'
+          : data?.cellularGeneration ?? (online ? '蜂窝' : '5G');
+      final color = online ? onlineLinkColor : const Color(0xffa1a6ad);
+      final nameKey = active && pending == null
+          ? const Key('desktop-network')
+          : Key('uplink-name-$id');
+      final dbm = _signalDbm(data, wifi);
+      final level = dbm == null ? '—' : '$dbm dBm';
+      final status = data?.linkState(wifi) ?? '检测中';
+      return Tooltip(
+        message: '$name · $status · $level',
+        child: InkWell(
+          key: Key('choose-$id'),
+          borderRadius: BorderRadius.circular(8),
+          onTap:
+              online &&
+                  widget.robot.networkAdmin &&
+                  _canOpen &&
+                  !_holding &&
+                  _overlay == null &&
+                  _bodyPending == null &&
+                  !_confirmReset &&
+                  !_boardLatched
+              ? () => _chooseUplink(wifi)
+              : null,
+          child: Container(
+            key: Key('uplink-$id'),
+            width: wifi ? 94 : 100,
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              color: active ? activeLinkBackground : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (wifi)
+                    Icon(
+                      Icons.wifi_rounded,
+                      key: nameKey,
+                      color: color,
+                      size: 18,
+                    )
+                  else
+                    Text(
+                      name,
+                      key: nameKey,
+                      style: TextStyle(
+                        height: 1.1,
+                        color: color,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15,
+                      ),
+                    ),
+                  const SizedBox(width: 5),
+                  Text(
+                    level,
+                    key: Key('uplink-signal-$id'),
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(
+                      color: _signalColor(dbm, wifi),
+                      height: 1.12,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: const [ui.FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        badge(true),
+        const SizedBox(width: 3),
+        badge(false),
+        if (pending != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Text(
+              pending,
+              key: const Key('desktop-network'),
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget _instruments(double width, String? network) {
     final live =
         _fresh && _status['ready'] == true && _fault == null && _lock == null;
@@ -250,8 +366,14 @@ extension _DesktopRemote on _ControlPageState {
         value is num && value.isFinite && value >= low && value <= high
         ? value
         : null;
-    final power = sample(body ? _status['power'] : null, 0, 100);
+    final reading = body
+        ? X1Reading.read(_liveChassis, _status['x1Sample'])
+        : null;
+    final power = reading != null
+        ? reading.power
+        : sample(body ? _status['power'] : null, 0, 100);
     final cpu = sample(live ? _status['cpuTemperature'] : null, -50, 200);
+    final x1 = (_liveChassis ?? widget.device.chassis)?.isX1 == true;
     final dog = sample(
       body ? _status['temperature'] ?? _status['temp'] : null,
       -50,
@@ -277,8 +399,16 @@ extension _DesktopRemote on _ControlPageState {
       '4g' => (Icons.cell_tower, '4G'),
       '5g' => (Icons.cell_tower, '5G'),
       'cellular' => (Icons.cell_tower, 'Cell'),
+      'switching' => (Icons.swap_horiz_rounded, '切换中'),
+      'confirming' => (Icons.sync_rounded, '确认中'),
       _ => (Icons.signal_wifi_off_rounded, '—'),
     };
+    // A missing or delayed cloud sample says nothing about the chassis.
+    // Keep both badges visible until a legacy board explicitly reports one link.
+    final dual =
+        !_localRoute &&
+        !widget.robot.demo &&
+        (_dualUplink || _desktopNetwork == null);
     final twoRows = width < 500;
     final small = width < 680;
     final gap = small
@@ -313,11 +443,7 @@ extension _DesktopRemote on _ControlPageState {
                 height: 1.12,
                 fontWeight: FontWeight.w600,
                 fontFeatures: const [ui.FontFeature.tabularFigures()],
-                color: warn
-                    ? color
-                    : text == null
-                    ? Colors.white54
-                    : Colors.white,
+                color: text == null ? Colors.white54 : Colors.white,
               ),
             ),
           ],
@@ -329,15 +455,26 @@ extension _DesktopRemote on _ControlPageState {
       InkWell(
         key: const Key('network-entry'),
         borderRadius: BorderRadius.circular(8),
-        onTap: _canOpen && !_holding && _bodyPending == null && !_confirmReset
+        onTap:
+            !dual &&
+                _canOpen &&
+                !_holding &&
+                _bodyPending == null &&
+                !_confirmReset
             ? () => _togglePanel(_OverlayPanel.network)
             : null,
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal: 4,
-            vertical: twoRows ? 3 : 10,
+            vertical: dual
+                ? 0
+                : twoRows
+                ? 3
+                : 10,
           ),
-          child: metric('network', '查看上装 IP 和网络设置', icon, link),
+          child: dual
+              ? _uplinkBar(network)
+              : metric('network', '查看上装 IP 和网络设置', icon, link),
         ),
       ),
       metric(
@@ -353,12 +490,13 @@ extension _DesktopRemote on _ControlPageState {
         Icons.memory_rounded,
         cpu == null ? null : '${cpu.toStringAsFixed(1)}°C',
       ),
-      metric(
-        'body',
-        '机身温度',
-        Icons.pets_rounded,
-        dog == null ? null : '${dog.toStringAsFixed(1)}°C',
-      ),
+      if (!x1)
+        metric(
+          'body',
+          '机身温度',
+          Icons.pets_rounded,
+          dog == null ? null : '${dog.toStringAsFixed(1)}°C',
+        ),
       metric(
         'rate',
         '实时视频下行速率',
@@ -383,13 +521,31 @@ extension _DesktopRemote on _ControlPageState {
         mainAxisSize: MainAxisSize.min,
         spacing: gap,
         children: [
-          if (twoRows)
-            for (final (a, b) in const [(0, 4), (1, 5), (2, 3)])
+          if (twoRows && dual) ...[
+            entries.first,
+            for (var i = 1; i < entries.length; i += 2)
               Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 spacing: 4,
-                children: [entries[a], entries[b]],
+                children: [
+                  entries[i],
+                  if (i + 1 < entries.length) entries[i + 1],
+                ],
+              ),
+          ] else if (twoRows)
+            for (final a in const [0, 1, 2])
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 4,
+                children: [
+                  entries[a],
+                  if (a < 2)
+                    entries[entries.length - 2 + a]
+                  else if (!x1)
+                    entries[3],
+                ],
               )
           else
             ...entries,
@@ -398,27 +554,89 @@ extension _DesktopRemote on _ControlPageState {
     );
   }
 
+  bool get _actualLan => switch (_status['controlRoute']) {
+    'lanDirect' => true,
+    'cloudGateway' => false,
+    _ => _localRoute,
+  };
+
+  // Keep STOP accessible above the dialog and the existing video mounted.
+  Widget _connectionPicker() {
+    void close() => _openOverlay(null);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ModalBarrier(
+          color: Colors.black45,
+          onDismiss: close,
+          semanticsLabel: '取消',
+        ),
+        ConnectionModePicker(
+          local: _localRoute,
+          monitorOnly: _pickerMonitorOnly,
+          peerAuto: widget.robot.peerVideoAuto(widget.device.sn),
+          videoRoute: _video ? _status['videoRoute'] as String? : null,
+          onClose: close,
+          onSelect: (mode) {
+            if (_overlay != _OverlayPanel.connection ||
+                _pickerMonitorOnly != _monitorOnlySwitch ||
+                _actualLan != _localRoute)
+              return;
+            close();
+            if (!_canChangeMode) return;
+            final lan = mode == ConnectionChoice.lan;
+            final peer = mode == ConnectionChoice.peer;
+            final sn = widget.device.sn;
+            final supported = widget.robot.peerVideoAuto(sn) != null;
+            if (peer && !supported) return;
+            if (lan != _localRoute) {
+              unawaited(
+                _changeControlMode(peerAuto: !lan && supported ? peer : null),
+              );
+              return;
+            }
+            // Both Internet choices share the existing control lease and
+            // room. Do not run the LAN handover or issue a motion command.
+            if (lan || !supported) return;
+            widget.robot.selectPeerVideo(sn, peer);
+            ScaffoldMessenger.of(context)
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                SnackBar(
+                  duration: const Duration(seconds: 2),
+                  content: Text(peer ? '已开启自动直连，等待 P2P 画面' : '已选择云端视频'),
+                ),
+              );
+          },
+        ),
+      ],
+    );
+  }
+
   Widget _topBar(double w) {
-    final actualLan = switch (_status['controlRoute']) {
-      'lanDirect' => true,
-      'cloudGateway' => false,
-      _ => _localRoute,
-    };
     final reset = _offerReset;
     final option = Theme.of(context).platform == TargetPlatform.macOS
         ? 'Option'
         : 'Alt';
     final network =
-        (_localRoute ? _status['network']?.toString() : _desktopNetwork) ??
+        (_localRoute
+            ? _status['network']?.toString()
+            : _toolbarSwitch ||
+                  (_working && _overlay == _OverlayPanel.network && _dualUplink)
+            ? 'switching'
+            : _desktopNetwork) ??
         (_resetTransition && _bodyPending != null ? _resetNetwork : null);
     final phone = widget.robot.isPhoneConsole;
     final compact = phone || w < 950;
     final tiny = w < 570;
-    final name = widget.device.displayName;
-    final sn = widget.device.sn;
-    final identity = RegExp(r'^[ -~]+$').hasMatch(name) && name != sn
-        ? name
-        : sn.substring(math.max(0, sn.length - 4));
+    final chassis = _liveChassis ?? _requestedChassis;
+    final product =
+        chassis?.driver == 'genisom_sdk' &&
+            chassis?.ready == true &&
+            !_upperOnly &&
+            (_liveChassis != null || !_sessionStarted)
+        ? chassis!.label
+        : null;
     return ColoredBox(
       key: const Key('control-status-bar'),
       color: consoleBlack,
@@ -432,19 +650,34 @@ extension _DesktopRemote on _ControlPageState {
               onPressed: _leaving ? null : _leave,
             ),
             if (!tiny) ...[
-              Tooltip(
-                message: '$name · $sn',
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: compact ? 60 : 160),
-                  child: Text(
-                    identity,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: compact ? 14 : 18,
-                      fontWeight: FontWeight.bold,
-                    ),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: compact ? (product == null ? 60 : 92) : 160,
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (product != null)
+                        Text(
+                          product,
+                          key: const Key('control-body-model'),
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: compact ? 14 : 17,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      _controlDeviceText(
+                        color: product == null ? Colors.white : consoleMuted,
+                        fontSize: product == null ? (compact ? 14 : 18) : 12,
+                        weight: product == null
+                            ? FontWeight.bold
+                            : FontWeight.normal,
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -484,13 +717,16 @@ extension _DesktopRemote on _ControlPageState {
             ),
             if (!widget.robot.demo)
               DesktopConnectionMode(
-                local: actualLan,
+                peerVideo: !_actualLan && _status['videoRoute'] == 'peerDirect',
+                local: _actualLan,
                 monitorOnly: _monitorOnlySwitch,
                 compact: compact,
                 phone: phone,
                 symbolsOnly: true,
-                enabled: _canChangeMode && actualLan == _localRoute,
-                onChanged: (_) => _changeControlMode(),
+                enabled:
+                    _overlay == _OverlayPanel.connection ||
+                    (_canChangeMode && _actualLan == _localRoute),
+                onPressed: () => _togglePanel(_OverlayPanel.connection),
               ),
             if (!tiny || !phone)
               IconButton(
@@ -511,14 +747,16 @@ extension _DesktopRemote on _ControlPageState {
             SizedBox(width: compact ? 4 : 8),
             SizedBox(
               height: 42,
-              width: tiny
+              width: reset && _wheel
+                  ? 108
+                  : tiny
                   ? 68
                   : compact
                   ? 104
                   : 164,
               child: _ConsoleButton(
                 key: Key(reset ? 'inline-reset' : 'official-emergency'),
-                text: reset ? 'RESET' : 'STOP',
+                text: reset ? (_wheel ? '解除急停' : 'RESET') : 'STOP',
                 tooltip: reset ? '解除急停' : '急停',
                 icon: reset
                     ? Icons.lock_open_rounded
@@ -683,12 +921,12 @@ extension _DesktopRemote on _ControlPageState {
                 : null,
           ),
         ),
-      if (_hasGo2Gears)
+      if (_hasGears)
         (
           11,
           _ConsoleButton(
-            key: const Key('go2-speed'),
-            text: _go2Speed.label,
+            key: Key('$_gearKey-speed'),
+            text: _fullStickRange ? '${_speed.stickPercent}%' : _speed.label,
             icon: Icons.speed_rounded,
             shortcut: 'Z',
             padKey: phone ? '→' : null,
@@ -696,7 +934,7 @@ extension _DesktopRemote on _ControlPageState {
             active: _overlay == _OverlayPanel.speed,
             tooltip: '选择速度档位',
             onTap:
-                _canShift &&
+                _canPreviewGear &&
                     (_overlay == null || _overlay == _OverlayPanel.speed)
                 ? () => _togglePanel(_OverlayPanel.speed)
                 : null,
@@ -704,6 +942,24 @@ extension _DesktopRemote on _ControlPageState {
         )
       else if (show('lowSpeed'))
         (10, posture('lowSpeed', '低速', Icons.speed_outlined, 'Z')),
+      if (_showObstacle)
+        (
+          10,
+          _ConsoleButton(
+            key: const Key('x1-obstacle'),
+            icon: Icons.radar_rounded,
+            text: '避障',
+            tooltip: '读取与设置机身避障',
+            arrow: true,
+            active: _overlay == _OverlayPanel.obstacle,
+            onTap:
+                _bodyReady &&
+                    _idle &&
+                    (_overlay == null || _overlay == _OverlayPanel.obstacle)
+                ? () => _togglePanel(_OverlayPanel.obstacle)
+                : null,
+          ),
+        ),
       ...[
         (
           10,
@@ -790,9 +1046,92 @@ extension _DesktopRemote on _ControlPageState {
     );
   }
 
-  Widget _go2SpeedPicker({required bool short}) {
+  Widget _obstaclePicker() {
+    final ready = _bodyReady && _showObstacle;
+    final open = ready ? _obstacleOpen : null;
+    final unavailable = ready && _obstacleAvailable == false;
+    final status = !ready
+        ? '机身连接不可用'
+        : _obstacleBusy
+        ? '正在核对机身状态…'
+        : open == null
+        ? '避障状态未确认'
+        : open
+        ? '避障开关已开启'
+        : '避障开关已关闭';
+    final enabled = ready && _idle && !_obstacleBusy;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Icon(
+              Icons.radar_rounded,
+              color: open == true && !unavailable ? _teal : Colors.white70,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                status,
+                key: const Key('x1-obstacle-status'),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            IconButton(
+              key: const Key('x1-obstacle-refresh'),
+              tooltip: '刷新避障状态',
+              icon: const Icon(Icons.refresh_rounded, color: Colors.white70),
+              onPressed: enabled ? () => _changeObstacle() : null,
+            ),
+          ],
+        ),
+        if (unavailable || _obstacleNote != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              [
+                if (unavailable) '机身报告避障当前不可用',
+                if (_obstacleNote != null) _obstacleNote!,
+              ].join(' · '),
+              style: const TextStyle(color: Colors.amberAccent, fontSize: 14),
+            ),
+          ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            for (final target in [true, false]) ...[
+              if (!target) const SizedBox(width: 12),
+              Expanded(
+                child: SizedBox(
+                  height: 48,
+                  child: _ConsoleButton(
+                    key: Key(target ? 'x1-obstacle-on' : 'x1-obstacle-off'),
+                    text: target ? '开启避障' : '关闭避障',
+                    active: open == target,
+                    icon: target
+                        ? Icons.shield_outlined
+                        : Icons.remove_circle_outline,
+                    onTap: enabled && open != null && open != target
+                        ? () => _changeObstacle(target)
+                        : null,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _speedPicker({required bool short}) {
     final phone = widget.robot.isPhoneConsole;
-    final selected = _padPreview ?? _go2Speed;
+    final selected = _padPreview ?? _speed;
     Widget cells(List<String> values, Color color) => Row(
       children: [
         for (final v in values)
@@ -819,13 +1158,15 @@ extension _DesktopRemote on _ControlPageState {
       mainAxisSize: MainAxisSize.min,
       children: [
         cells(
-          phone
+          _percentGears
+              ? const ['档位', '摇杆输出比例']
+              : phone
               ? const ['档位', '前进 m/s', '后退 m/s', '横移 m/s', '转向 rad/s']
               : const ['档位', '前进', '后退', '横移', '旋转'],
           Colors.white70,
         ),
         SizedBox(height: short ? 2 : 6),
-        for (final speed in _Go2Speed.values)
+        for (final speed in _Speed.values)
           Padding(
             padding: EdgeInsets.symmetric(vertical: short ? 1 : 3),
             child: Material(
@@ -837,9 +1178,9 @@ extension _DesktopRemote on _ControlPageState {
                 selected: speed == selected,
                 button: true,
                 child: InkWell(
-                  key: ValueKey('go2-gear-${speed.name}'),
+                  key: ValueKey('$_gearKey-gear-${speed.name}'),
                   borderRadius: BorderRadius.circular(12),
-                  onTap: _canShift ? () => _selectGo2Speed(speed) : null,
+                  onTap: _canPreviewGear ? () => _pickSpeed(speed) : null,
                   child: SizedBox(
                     height: short
                         ? 34
@@ -847,18 +1188,24 @@ extension _DesktopRemote on _ControlPageState {
                         ? 42
                         : 50,
                     child: cells([
-                      speed.label,
-                      speed.forward,
-                      speed.reverse,
-                      speed.lateral,
-                      speed.yaw,
+                      _fullStickRange && speed == _Speed.standard
+                          ? '中速'
+                          : speed.label,
+                      if (_percentGears)
+                        '${_fullStickRange ? speed.stickPercent : speed.x1Percent}%'
+                      else ...[
+                        speed.forward,
+                        speed.reverse,
+                        speed.lateral,
+                        speed.yaw,
+                      ],
                     ], speed == selected ? _mint : Colors.white),
                   ),
                 ),
               ),
             ),
           ),
-        if (!phone) ...[
+        if (!phone && !_percentGears) ...[
           const SizedBox(height: 8),
           const Text(
             '满杆指令上限 · 移动 m/s · 旋转 rad/s',
@@ -896,11 +1243,19 @@ extension _DesktopRemote on _ControlPageState {
         ? 26.0
         : 48.0;
     final title = switch (panel) {
-      _OverlayPanel.camera || _OverlayPanel.volume => '设置',
+      _OverlayPanel.camera ||
+      _OverlayPanel.volume ||
+      _OverlayPanel.joysticks => '设置',
       _OverlayPanel.speech => '文字喊话',
       _OverlayPanel.status => '解除急停 · ${widget.device.displayName}',
       _OverlayPanel.keys => widget.robot.isPhoneConsole ? '手柄快捷键' : '键盘快捷键',
-      _OverlayPanel.speed => 'Go2 速度档位',
+      _OverlayPanel.obstacle => 'X1-W 避障',
+      _OverlayPanel.speed =>
+        _genisomGears
+            ? '${_liveChassis!.label} 速度档位'
+            : _x1Gears
+            ? 'X1 速度档位'
+            : 'Go2 速度档位',
       _ => '',
     };
     final maxHeight = math.max(
@@ -908,7 +1263,7 @@ extension _DesktopRemote on _ControlPageState {
       size.height - bottom - (widget.robot.isPhoneConsole ? 4 : 64),
     );
     final phone = widget.robot.isPhoneConsole;
-    final tabs = settings && _hasTools
+    final tabs = settings
         ? Container(
             height: 44,
             decoration: BoxDecoration(
@@ -918,16 +1273,25 @@ extension _DesktopRemote on _ControlPageState {
             ),
             child: Row(
               children: [
-                for (final (tab, label, icon, key) in const [
+                for (final (tab, label, icon, key) in [
                   (_OverlayPanel.camera, '摄像头', Icons.videocam_outlined, 'C'),
-                  (_OverlayPanel.volume, '音量', Icons.volume_up_outlined, 'V'),
+                  if (_hasTools)
+                    (_OverlayPanel.volume, '音量', Icons.volume_up_outlined, 'V'),
+                  (
+                    _OverlayPanel.joysticks,
+                    '摇杆',
+                    Icons.sports_esports_outlined,
+                    'sticks',
+                  ),
                 ])
                   Expanded(
                     child: _ConsoleButton(
                       key: ValueKey('settings-$key'),
                       text: label,
                       icon: icon,
-                      tooltip: phone ? label : '$label · $key',
+                      tooltip: phone || tab == _OverlayPanel.joysticks
+                          ? label
+                          : '$label · $key',
                       active: tab == panel,
                       flat: true,
                       onTap:
@@ -1000,9 +1364,13 @@ extension _DesktopRemote on _ControlPageState {
                               ),
                             ),
                           if (phone && panel == _OverlayPanel.speed)
-                            const Text(
-                              '↑↓ 选择   → 确认   ← 取消',
-                              style: TextStyle(
+                            Text(
+                              _stopping != null
+                                  ? '停车确认中   ← 取消'
+                                  : _canShift
+                                  ? '↑↓ 选择   → 确认   ← 取消'
+                                  : '↑↓ 预选   回中后确认',
+                              style: const TextStyle(
                                 color: Colors.white70,
                                 fontSize: 12,
                               ),
@@ -1029,6 +1397,10 @@ extension _DesktopRemote on _ControlPageState {
                             : SingleChildScrollView(
                                 child: switch (panel) {
                                   _OverlayPanel.volume => _volumeSettings(),
+                                  _OverlayPanel.joysticks => Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [joystickVisibilitySwitch()],
+                                  ),
                                   _OverlayPanel.speech => AudioPanel(
                                     robot: widget.robot,
                                     sn: widget.device.sn,
@@ -1037,7 +1409,8 @@ extension _DesktopRemote on _ControlPageState {
                                     onBusy: _panelStatus,
                                   ),
                                   _OverlayPanel.keys => _desktopKeys(),
-                                  _OverlayPanel.speed => _go2SpeedPicker(
+                                  _OverlayPanel.obstacle => _obstaclePicker(),
+                                  _OverlayPanel.speed => _speedPicker(
                                     short: phone && maxHeight < 248,
                                   ),
                                   _OverlayPanel.status => _resetPanel(),
@@ -1118,111 +1491,65 @@ extension _DesktopRemote on _ControlPageState {
       ),
   ];
 
-  Future<void> _applyVolume() async {
-    final revision = _revision;
-    for (final entry in Map.of(_gainDraft).entries) {
-      if (!mounted ||
-          _revision != revision ||
-          _overlay != _OverlayPanel.volume ||
-          !_canOpen ||
-          !_video ||
-          !_hasTools)
-        return;
-      await _action(
-        _videoEpoch,
-        entry.key,
-        entry.key == 'micGain' ? '麦克风增益' : '扬声器增益',
-        entry.value.toStringAsFixed(1),
-      );
-      if (!mounted ||
-          _overlay != _OverlayPanel.volume ||
-          _revision != revision ||
-          _gains[entry.key] != entry.value)
-        return;
-      _draftGain(entry.key, null);
-    }
-  }
-
   Widget _volumeSettings() {
     final phone = widget.robot.isPhoneConsole;
-    final enabled = _canOpen && _video;
+    final enabled = _canOpen && _video && _speakerGain != null;
+    final observed = _speakerGain;
+    final draft = _gainDraft;
+    final actual = observed == null ? '—' : '${observed.round()}%';
+    final percent = draft == null ? actual : '$actual → ${draft.round()}%';
+    final size = phone ? 14.0 : 18.0;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        for (final (name, label, icon) in const [
-          ('micGain', '麦克风', Icons.mic_none_rounded),
-          ('speakerGain', '扬声器', Icons.volume_up_outlined),
-        ])
-          Builder(
-            builder: (context) {
-              final level = _gainDraft[name] ?? _gains[name] ?? 1.0;
-              final slider = Slider(
-                key: ValueKey(name),
-                padding: EdgeInsets.symmetric(
-                  vertical: phone ? 10 : 17,
-                  horizontal: phone ? 16 : 2,
-                ),
-                max: 10,
-                divisions: 100,
-                value: level,
-                activeColor: consoleTeal,
-                inactiveColor: Colors.white30,
-                thumbColor: Colors.white,
-                onChanged: enabled ? (v) => _draftGain(name, v) : null,
-              );
-              final percent = '${(level * 10).round()}%';
-              if (phone) {
-                return SizedBox(
-                  height: 44,
-                  child: Row(
-                    children: [
-                      Icon(icon, size: 18),
-                      const SizedBox(width: 6),
-                      Text(label, style: const TextStyle(fontSize: 13)),
-                      Expanded(child: slider),
-                      SizedBox(
-                        width: 48,
-                        child: Text(
-                          percent,
-                          textAlign: TextAlign.end,
-                          style: const TextStyle(fontSize: 13),
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }
-              return Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: 14,
-                  horizontal: 8,
-                ),
-                child: Column(
-                  children: [
-                    Row(
-                      children: [
-                        Icon(icon),
-                        const SizedBox(width: 10),
-                        Text(label, style: const TextStyle(fontSize: 18)),
-                        const Spacer(),
-                        Text(percent, style: const TextStyle(fontSize: 18)),
-                      ],
-                    ),
-                    slider,
-                  ],
-                ),
-              );
-            },
+        Row(
+          children: [
+            Icon(Icons.volume_up_outlined, size: phone ? 18 : 24),
+            const SizedBox(width: 8),
+            Text('机器人音量', style: TextStyle(fontSize: size)),
+            const Spacer(),
+            Text(percent, style: TextStyle(fontSize: size)),
+          ],
+        ),
+        Slider(
+          key: const ValueKey('speakerGain'),
+          padding: EdgeInsets.symmetric(
+            vertical: phone ? 10 : 17,
+            horizontal: 12,
           ),
-        SizedBox(height: phone ? 4 : 28),
+          max: 100,
+          divisions: 100,
+          value: draft ?? observed ?? 0,
+          activeColor: consoleTeal,
+          inactiveColor: Colors.white30,
+          thumbColor: Colors.white,
+          semanticFormatterCallback: (v) => '${v.round()}%',
+          onChanged: enabled ? _draftGain : null,
+        ),
+        Text(
+          '喊话、文字播报和音频播放共用此音量',
+          style: TextStyle(color: Colors.white70, fontSize: phone ? 11 : 14),
+        ),
+        SizedBox(height: phone ? 8 : 24),
         SizedBox(
           width: phone ? 210 : 284,
           height: phone ? 44 : 48,
           child: FilledButton(
             key: const Key('apply-volume'),
             style: phone ? phoneApplyStyle : consoleApplyStyle,
-            onPressed: enabled && _gainDraft.isNotEmpty ? _applyVolume : null,
-            child: const Text('应用设置'),
+            onPressed: enabled && draft != null
+                ? () => _applyGain(draft)
+                : null,
+            child: Text(
+              enabled && draft != null
+                  ? '应用设置'
+                  : _gainMessage ??
+                        (_gainLoading
+                            ? '正在读取音量'
+                            : _gainUnavailable
+                            ? '未读到机器人音量'
+                            : '应用设置'),
+            ),
           ),
         ),
       ],

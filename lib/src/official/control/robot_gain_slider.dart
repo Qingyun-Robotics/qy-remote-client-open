@@ -9,12 +9,12 @@ class RobotGainSlider extends StatefulWidget {
     required this.label,
     required this.confirmed,
     required this.onApply,
-    this.shortcuts,
+    this.status,
   });
   final String label;
   final double? confirmed;
   final ValueChanged<double>? onApply;
-  final Widget? shortcuts;
+  final String? status;
   @override
   State<RobotGainSlider> createState() => _RobotGainSliderState();
 }
@@ -29,23 +29,18 @@ class _RobotGainSliderState extends State<RobotGainSlider> {
 
   @override
   Widget build(BuildContext context) {
-    final value = _preview ?? widget.confirmed ?? 1.0;
+    final value = _preview ?? widget.confirmed ?? 0.0;
     const ink = ControlGlass.ink;
     const accent = ControlWorkspace.accent;
     final status = _preview != null
-        ? '目标 ${value.toStringAsFixed(1)}'
-        : widget.confirmed == null
-        ? '板端未确认'
-        : '上次设置 ${value.toStringAsFixed(1)}';
+        ? '目标 ${value.round()}%'
+        : widget.status ??
+              (widget.confirmed == null ? '上装未确认' : '当前 ${value.round()}%');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            if (widget.shortcuts != null) ...[
-              widget.shortcuts!,
-              const SizedBox(width: 6),
-            ],
             Expanded(
               child: Text(
                 widget.label,
@@ -85,11 +80,10 @@ class _RobotGainSliderState extends State<RobotGainSlider> {
           child: Slider(
             value: value,
             min: 0,
-            max: 10,
-            divisions: 20,
-            semanticFormatterCallback: (candidate) => candidate == value
-                ? status
-                : '目标 ${candidate.toStringAsFixed(1)}',
+            max: 100,
+            divisions: 100,
+            semanticFormatterCallback: (candidate) =>
+                candidate == value ? status : '目标 ${candidate.round()}%',
             onChanged: widget.onApply == null
                 ? null
                 : (next) => setState(() => _preview = next),
